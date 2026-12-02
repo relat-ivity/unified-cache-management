@@ -62,6 +62,14 @@ KVB_CACHE_FORMAT = b"UCM_KVB_ALL_V091_FP32_CHECKPOINTS"
 END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V1"
 END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
+KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V1"
+DEFAULT_KVB_RECOMPUTE_TOKENS = 8
+
+
+def validate_kvb_recompute_tokens(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("kvb_recompute_tokens must be a non-negative integer")
+    return value
 
 
 @dataclass(frozen=True)
@@ -639,6 +647,7 @@ class LoadChunkMeta:
     # 本 step 使用后半段时，仍可能需要前面 g 来扣除历史入口贡献。
     output_offset: int = 0
     output_length: int = 0
+    recompute_until: int = 0
 
     @property
     def shift(self):
@@ -676,6 +685,7 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
     end_prefix_load: EndPrefix | None = None
     end_prefix_resumed: bool = False
     end_prefix_attempt: bytes = b""
+    recompute_checkpoints: dict[int, tuple[tuple[int, bytes], ...]] = field(default_factory=dict)
 
 
 @dataclass
@@ -689,11 +699,15 @@ class KVBWorkerMetadata(UCMWorkerMetadata):
         return self
 
 
-def build_step_chunk_metadata(chunks, start, end, alignment, *, source_aligned=False):
+def build_step_chunk_metadata(
+    chunks, start, end, alignment, *, source_aligned=False, honor_recompute=False,
+):
     """将请求级命中裁到本 step，按目标或源 block 边界生成加载描述。"""
     result = []
     for chunk in chunks:
         first = max(start, chunk.destination_start)
+        if honor_recompute:
+            first = max(first, chunk.recompute_until)
         last = min(end, chunk.destination_start + chunk.length)
         # FA 相对目标零点对齐，Mamba 相对源 block 映射起点对齐。
         origin = chunk.destination_start if source_aligned else 0
@@ -1103,6 +1117,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.max_model_len = vllm_config.model_config.max_model_len
         self.vllm_config = vllm_config
         self.hf_text_config = vllm_config.model_config.hf_text_config
+        self.kvb_recompute_tokens = validate_kvb_recompute_tokens(
+            self.launch_config.get("kvb_recompute_tokens", DEFAULT_KVB_RECOMPUTE_TOKENS)
+        )
 
         padding = self.launch_config.get("padding_config") or {}
         end = padding.get("chunk_end_token_id", -1)
@@ -1145,6 +1162,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         tuple(tensor.shared_by)
                         for tensor in kv_cache_config.kv_cache_tensors
                     ),
+                    *((KVB_RECOMPUTE_CHECKPOINT, self.kvb_recompute_tokens)
+                      if self.kvb_recompute_tokens else ()),
                 )
             )
 
@@ -1518,6 +1537,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 continue
             dst = current.chunk_start_positions[key]
             src = old.chunk_start_positions[key]
+            recompute_until = dst + min(self.kvb_recompute_tokens, current.chunk_lens[key])
             # 先选完整源 checkpoint，目标同步移动，保留块内偏移。
             lead = (-src) % self.block_size
             src, dst = src + lead, dst + lead
@@ -1530,9 +1550,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             length, groups = verify_range(key, src, length, fa_groups)
             if not length:
                 continue
-            fa_hits.append(LoadChunkMeta(key, src, dst, length, groups))
+            if recompute_until >= dst + length:
+                continue
+            fa_hits.append(LoadChunkMeta(key, src, dst, length, groups, recompute_until=recompute_until))
             # GDN 只取 FA 成功范围内的完整源 blocks，目标位置可以带块内偏移。
-            first = (src + self.block_size - 1) // self.block_size * self.block_size
+            first = src + max(0, (recompute_until - dst) // self.block_size) * self.block_size
             last = (src + length) // self.block_size * self.block_size
             if first >= last:
                 continue
@@ -1541,7 +1563,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             if mamba_length:
                 # 用源范围的相对位移计算 GDN 目标起点，保持源目标内容对应。
                 mamba_hits.append(
-                    LoadChunkMeta(key, first, dst + first - src, mamba_length, groups)
+                    LoadChunkMeta(key, first, dst + first - src, mamba_length, groups,
+                                  recompute_until=recompute_until)
                 )
         return fa_hits, mamba_hits
 
@@ -1780,8 +1803,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             and req_meta.cache_write_limit <= step_start
         )
         chunks = build_step_chunk_metadata(
-            getattr(req_meta, "load_chunk_meta", []),
-            step_start, min(step_end, logits_limit), 1,
+            getattr(req_meta, "load_chunk_meta", []), step_start, min(step_end, logits_limit), 1,
+            honor_recompute=True,
         )
         mamba_chunks = build_step_mamba_chunk_metadata(
             getattr(req_meta, "mamba_load_chunk_meta", []),
@@ -1795,7 +1818,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         future_fa = []
         for chunk in mamba_chunks:
             first = chunk.destination_start + chunk.output_offset
-            if first >= step_start and first + chunk.output_length > step_end:
+            if step_start <= max(first, chunk.recompute_until) < step_end < first + chunk.output_length:
                 future_fa.extend(
                     build_step_chunk_metadata(
                         [
@@ -1805,7 +1828,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         ],
                         step_end,
                         first + chunk.output_length,
-                        1,
+                    1, honor_recompute=True,
                     )
                 )
         # 推进 scheduler 已下发计划的位置，尚不代表 worker 已完成计算。
@@ -1832,7 +1855,36 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             end_prefix_save=save_point,
             end_prefix_resumed=end_prefix_resumed,
             end_prefix_attempt=uuid4().bytes if save_point is not None else b"",
+            recompute_checkpoints=self._recompute_checkpoint_plan(req_meta, step_start, step_end),
         )
+
+    def _recompute_checkpoint_key(self, block_key, offset):
+        return self.request_hasher((KVB_RECOMPUTE_CHECKPOINT, block_key, offset))
+
+    def _recompute_checkpoint_plan(self, request, start, end):
+        cluster = getattr(request, "new_kv_cluster", None)
+        if not self.kvb_recompute_tokens or cluster is None:
+            return {}
+        if request.cache_write_limit is not None:
+            end = min(end, request.cache_write_limit)
+        info = cluster.kvcluster_info
+        cuts = sorted({
+            origin + self.kvb_recompute_tokens
+            for key, origin in info.chunk_start_positions.items()
+            if self.kvb_recompute_tokens < info.chunk_lens[key]
+            and start < origin + self.kvb_recompute_tokens <= end
+        })
+        result = {}
+        for cut in cuts:
+            keys = []
+            for group in self.group_manager.state_groups:
+                block, offset = divmod(cut, group.block_size)
+                hashes = request.group_ucm_block_ids[group.group_id]
+                if offset and block < len(hashes):
+                    keys.append((group.group_id, self._recompute_checkpoint_key(hashes[block], offset)))
+            if keys:
+                result[cut] = tuple(keys)
+        return result
 
     def _end_prefix_io(self, keys, *, write):
         staging = self.kv_cache_layout_kvb
@@ -2017,12 +2069,58 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             }
         )
 
+    def _save_recompute_checkpoints(self, metadata, context):
+        captured = getattr(context, "kvb_recompute_states", {})
+        staging = self.kv_cache_layout_kvb
+        pages = []
+        for rid, request in sorted(metadata.request_meta.items()):
+            for cut, keys in getattr(request, "recompute_checkpoints", {}).items():
+                states = captured.get(rid, {}).get(cut, {})
+                for gid, key in keys:
+                    names = self._kv_cache_config.kv_cache_groups[gid].layer_names
+                    pages.append((rid, gid, key, names, states))
+        if not pages:
+            return
+        failed = self._connector_worker_meta.load_failed_reqs
+        ready = self._get_tp_agreed_reuse_flags([
+            rid not in failed and all(
+                name in states and self.kv_caches[name][1].dtype == torch.float32 for name in names
+            )
+            for rid, _, _, names, states in pages
+        ])
+        pages = [page for page, accepted in zip(pages, ready) if accepted]
+        for start in range(0, len(pages), staging.load_num_blocks):
+            batch = pages[start : start + staging.load_num_blocks]
+            ptrs, keys, request_keys = [], [], defaultdict(set)
+            for slot, (rid, gid, key, names, states) in enumerate(batch):
+                for col in staging.layout.group_columns[gid]:
+                    staging.buffers[col][slot].zero_()
+                for name in names:
+                    state = self.kv_caches[name][1]
+                    staging.tensor_view(state)[slot].copy_(states[name])
+                ptrs.append(staging.extract_block_addrs([slot], gid)[0])
+                request_keys[rid].add(key)
+                keys.append(key if self.tp_rank % self.tp_size == 0 else self.request_hasher(key))
+            event = self._get_dump_event_handle()
+            try:
+                task = self._rank_consistency.submit_dump(
+                    self.store, request_keys, keys, [0] * len(keys), np.asarray(ptrs), event,
+                )
+                self._rank_consistency.wait_dump(task)
+            except Exception as exc:  # noqa: BLE001 - a missing sidecar uses a block checkpoint
+                logger.warning("KVB recompute checkpoint dump failed: %s", exc)
+            finally:
+                if event:
+                    self.device.destroy_event_handle(event)
+                self._rank_consistency.finish_dump(set(request_keys))
+
     def wait_for_save(self):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
         self._save_prefix(metadata)
         context = self._kvb_fa_context
+        self._save_recompute_checkpoints(metadata, context)
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
             name for group in self._kv_cache_config.kv_cache_groups
@@ -2096,6 +2194,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             if getattr(request, "reset_kvb_state", False):
                 self.kvb_cross_step_states.pop(request_id, None)
         jobs = []
+        cut_jobs = []
+        self._recompute_loads = {}
         count = 0
         for request_id, request in metadata.request_meta.items():
             for chunk_index, chunk in enumerate(
@@ -2109,6 +2209,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     ids = list(range(count, count + len(group.block_ids)))
                     jobs.append((request_id, chunk_index, request, chunk, group, ids))
                     count += len(ids)
+                    first = chunk.destination_start + chunk.output_offset
+                    offset = chunk.recompute_until - first
+                    if (
+                        len(request.load_chunk_meta) <= chunk_index
+                        < len(request.load_chunk_meta) + len(request.mamba_load_chunk_meta)
+                        and 0 < offset < group.block_size
+                    ):
+                        block_key = group.block_ids[int(group.has_previous_state) + chunk.output_offset // group.block_size]
+                        key = self._recompute_checkpoint_key(block_key, offset)
+                        cut_jobs.append((request_id, chunk_index, group.group_id, key))
         if not jobs:
             self._prepare_reuse_masks_and_metadata(forward_context, metadata, set())
             return
@@ -2147,6 +2257,24 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     chunk_index,
                     exc,
                 )
+        cut_pending, cut_ptrs, cut_keys = [], [], []
+        cut_context = defaultdict(list)
+        for index, (rid, job_index, gid, key) in enumerate(cut_jobs):
+            slot = count + index
+            if slot >= self.kv_cache_layout_kvb.load_num_blocks:
+                break
+            cut_keys.append(key if self.tp_rank % self.tp_size == 0 else self.request_hasher(key))
+            cut_context[rid].append(key)
+            cut_ptrs.append(self.kv_cache_layout_kvb.extract_block_addrs([slot], gid)[0])
+            cut_pending.append((rid, job_index, gid, slot))
+        cut_task = None
+        if cut_pending:
+            try:
+                cut_task = self._rank_consistency.submit_load(
+                    self.store, cut_context, cut_keys, [0] * len(cut_keys), np.asarray(cut_ptrs),
+                )
+            except Exception:  # noqa: BLE001 - optional sidecars
+                pass
         completed = []
         # 即使其他组失败，也必须等待每个已提交任务结束。
         for job, task in pending:
@@ -2158,6 +2286,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 logger.warning(
                     "KVB wait failed for %s chunk %s: %s", job[0], job[1], exc
                 )
+        if cut_pending:
+            ready = cut_task is not None
+            if cut_task is not None:
+                try:
+                    self._rank_consistency.wait_load(cut_task)
+                except Exception:  # noqa: BLE001 - optional sidecars
+                    ready = False
+            if self._get_tp_agreed_reuse_flags([ready])[0]:
+                for rid, job_index, gid, slot in cut_pending:
+                    self._recompute_loads[rid, job_index, gid] = slot
         # 同一 chunk 任一组失败，就跳过该 chunk 的所有加载后处理。
         for job in completed:
             if (job[0], job[1]) in failed:
@@ -2288,6 +2426,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         conv_view = self.kv_cache_layout_kvb.tensor_view(conv)[
             ids[0] : ids[-1] + 1
         ]
+        cut_slot = self._recompute_loads.get((request_id, chunk_index, group.group_id))
+        offset = chunk.recompute_until - start
+        effective_start = start
+        if cut_slot is not None and state.dtype == torch.float32 and 0 < offset < group.block_size:
+            suffix_g = selected_g.reshape(-1, selected_g.shape[-1])[offset:]
+            cut_state = self.kv_cache_layout_kvb.tensor_view(state)[cut_slot]
+            log_decay = suffix_g.float().cumsum(dim=0)[group.block_size - offset - 1 :: group.block_size]
+            decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (clean.ndim - 2)))
+            selected_clean = state_view[preceding + first : preceding + last].float() - decay * cut_state
+            selected_g = suffix_g
+            effective_start += offset
         # states 用于组合，source_states 用于非对齐槽位保存，g 按目标 token 写回。
         self.kvb_denoised_states[(request_id, chunk_index, name)] = {
             "chunk_hash": chunk.chunk_hash,
@@ -2299,9 +2448,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             "destination_block_ids": list(slots),
             "destination_start_offset": start % group.block_size,
             "block_size": group.block_size,
-            "source_start": chunk.source_start + chunk.output_offset,
-            "destination_start": chunk.destination_start + chunk.output_offset,
-            "length": chunk.output_length,
+            "source_start": chunk.source_start + chunk.output_offset + effective_start - start,
+            "destination_start": effective_start,
+            "checkpoint_start": start,
+            "length": chunk.output_length - (effective_start - start),
         }
 
     def _get_tp_agreed_reuse_flags(self, ready):
@@ -2393,8 +2543,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 and any(
                     c.chunk_hash == cross_step_state["chunk_hash"]
                     and c.destination_start + c.output_offset
-                    == cross_step_state["destination_start"]
-                    and c.output_length == cross_step_state["length"]
+                    == cross_step_state.get("checkpoint_start", cross_step_state["destination_start"])
+                    and c.destination_start + c.output_offset + c.output_length == terminal
                     for c in getattr(request, "mamba_load_chunk_meta", ())
                 )
             )
@@ -2470,6 +2620,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context.kvb_fa_reuse = {}
         self._kvb_fa_context = context
         context.kvb_gdn_cache_write_limits = {}
+        context.kvb_recompute_states = {}
+        context.kvb_recompute_targets = {}
+        context.kvb_recompute_enabled = self.kvb_recompute_tokens > 0
         context.kvb_end_prefix_targets = {}
         context.kvb_end_prefix_states = {}
         context.kvb_end_prefix_resumed = set()
@@ -2496,6 +2649,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for rid, request in metadata.request_meta.items():
             if rid not in indices:
                 continue
+            if cuts := getattr(request, "recompute_checkpoints", {}):
+                context.kvb_recompute_targets[rid] = tuple(cuts)
             point = getattr(request, "end_prefix_save", None)
             if point is not None and rid not in getattr(
                 self._connector_worker_meta, "load_failed_reqs", ()
@@ -2609,8 +2764,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             ):
                 job_index = fa_count + chunk_index
                 index = indices.get(rid)
-                first = chunk.destination_start + chunk.output_offset
-                last = first + chunk.output_length
+                checkpoint_start = chunk.destination_start + chunk.output_offset
+                last = checkpoint_start + chunk.output_length
+                first = max(checkpoint_start, chunk.recompute_until)
                 valid = (
                     allow_reuse
                     and index is not None
@@ -2625,11 +2781,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     mask = context.compute_masks[index]
                     step_end = inputs["positions"][index] + len(mask)
                     valid = (
-                        0 <= offset < len(mask)
+                        first < last and 0 <= offset < len(mask)
                         and chunk.output_length % block_size == 0
                         and bool(
                             mask[
-                                offset : min(len(mask), offset + chunk.output_length)
+                                offset : min(len(mask), offset + last - first)
                             ].all()
                         )
                     )
@@ -2695,11 +2851,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                             valid = False
                             break
                         count = chunk.output_length // block_size
-                        first_block = first // block_size
+                        first_block = checkpoint_start // block_size
                         table = tables[name][index]
                         if (
                             span["destination_start"] != first
-                            or span["length"] != chunk.output_length
+                            or span["length"] != last - first
                             or table[first_block : first_block + count]
                             != span["destination_block_ids"]
                             or len(span["destination_block_ids"]) != count
@@ -2726,7 +2882,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         cross_step_state = {
                             "chunk_hash": chunk.chunk_hash,
                             "destination_start": first,
-                            "length": chunk.output_length,
+                            "checkpoint_start": checkpoint_start,
+                            "length": last - first,
                             "fa_start": step_end,
                             "fa": future,
                             "layers": {
