@@ -9,9 +9,9 @@
 # Alternatively, you can still use kv_connector_extra_config in KVTransferConfig
 # for backward compatibility.
 
-# For UCMKvBridgeHybridConnector, recompute this many tokens at the start of
-# each matched chunk. Set 0 to disable. Missing GDN cut checkpoints fall back
-# to recomputing through the next source block boundary.
+# For UCMKvBridgeHybridConnector, recompute this many additional tokens from
+# the first reusable source block of each matched chunk. Set 0 to disable.
+# Missing GDN cut checkpoints fall back to the next source block boundary.
 kvb_recompute_tokens: 8
 
 ucm_connectors:

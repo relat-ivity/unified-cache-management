@@ -63,6 +63,7 @@ END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V1"
 END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
 KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V1"
+KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 8
 
 
@@ -70,6 +71,13 @@ def validate_kvb_recompute_tokens(value):
     if type(value) is not int or value < 0:
         raise ValueError("kvb_recompute_tokens must be a non-negative integer")
     return value
+
+
+def full_source_block_range(start, length, block_size):
+    """Return the token range covered by complete source blocks in a chunk."""
+    first = start + (-start) % block_size
+    last = (start + length) // block_size * block_size
+    return first, max(first, last)
 
 
 @dataclass(frozen=True)
@@ -647,6 +655,7 @@ class LoadChunkMeta:
     # 本 step 使用后半段时，仍可能需要前面 g 来扣除历史入口贡献。
     output_offset: int = 0
     output_length: int = 0
+    # Absolute target position after the extra recomputation, or zero if disabled.
     recompute_until: int = 0
 
     @property
@@ -1162,7 +1171,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         tuple(tensor.shared_by)
                         for tensor in kv_cache_config.kv_cache_tensors
                     ),
-                    *((KVB_RECOMPUTE_CHECKPOINT, self.kvb_recompute_tokens)
+                    *((KVB_RECOMPUTE_POLICY, self.kvb_recompute_tokens)
                       if self.kvb_recompute_tokens else ()),
                 )
             )
@@ -1535,29 +1544,25 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for key in dict.fromkeys(current.chunk_hash_ids):
             if key not in old.chunk_lens:
                 continue
-            dst = current.chunk_start_positions[key]
-            src = old.chunk_start_positions[key]
-            recompute_until = dst + min(self.kvb_recompute_tokens, current.chunk_lens[key])
-            # 先选完整源 checkpoint，目标同步移动，保留块内偏移。
-            lead = (-src) % self.block_size
-            src, dst = src + lead, dst + lead
-            length = min(current.chunk_lens[key], old.chunk_lens[key]) - lead
-            # 不再先裁目标整块，否则会丢掉可用的源 checkpoint。
-            length = length // self.block_size * self.block_size
-            if length <= 0:
+            source_origin = old.chunk_start_positions[key]
+            src, source_end = full_source_block_range(
+                source_origin, min(current.chunk_lens[key], old.chunk_lens[key]), self.block_size,
+            )
+            # Keep the same content offset on the target, which can be unaligned.
+            dst = current.chunk_start_positions[key] + (src - source_origin)
+            length = source_end - src
+            recompute = self.kvb_recompute_tokens
+            if length <= recompute:
                 continue
             # K/V 加载范围和 GDN 跳过范围分别检查，缺失状态不能发布跳过。
             length, groups = verify_range(key, src, length, fa_groups)
-            if not length:
+            if length <= recompute:
                 continue
-            if recompute_until >= dst + length:
-                continue
+            recompute_until = dst + recompute if recompute else 0
             fa_hits.append(LoadChunkMeta(key, src, dst, length, groups, recompute_until=recompute_until))
             # GDN 只取 FA 成功范围内的完整源 blocks，目标位置可以带块内偏移。
-            first = src + max(0, (recompute_until - dst) // self.block_size) * self.block_size
-            last = (src + length) // self.block_size * self.block_size
-            if first >= last:
-                continue
+            first = src + recompute // self.block_size * self.block_size
+            last = src + length
             # Mamba 缓存缺失只关闭 GDN 复用，已确认的 FA 命中仍保留。
             mamba_length, groups = verify_range(key, first, last - first, state_groups)
             if mamba_length:
@@ -1828,7 +1833,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         ],
                         step_end,
                         first + chunk.output_length,
-                    1, honor_recompute=True,
+                        1, honor_recompute=True,
                     )
                 )
         # 推进 scheduler 已下发计划的位置，尚不代表 worker 已完成计算。
@@ -1863,19 +1868,20 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def _recompute_checkpoint_plan(self, request, start, end):
         cluster = getattr(request, "new_kv_cluster", None)
-        if not self.kvb_recompute_tokens or cluster is None:
+        recompute = self.kvb_recompute_tokens
+        if cluster is None or recompute % self.block_size == 0:
             return {}
         if request.cache_write_limit is not None:
             end = min(end, request.cache_write_limit)
         info = cluster.kvcluster_info
-        cuts = sorted({
-            origin + self.kvb_recompute_tokens
-            for key, origin in info.chunk_start_positions.items()
-            if self.kvb_recompute_tokens < info.chunk_lens[key]
-            and start < origin + self.kvb_recompute_tokens <= end
-        })
+        cuts = set()
+        for key, origin in info.chunk_start_positions.items():
+            first, last = full_source_block_range(origin, info.chunk_lens[key], self.block_size)
+            cut = first + recompute
+            if start < cut <= end and cut < last:
+                cuts.add(cut)
         result = {}
-        for cut in cuts:
+        for cut in sorted(cuts):
             keys = []
             for group in self.group_manager.state_groups:
                 block, offset = divmod(cut, group.block_size)
@@ -2451,6 +2457,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             "source_start": chunk.source_start + chunk.output_offset + effective_start - start,
             "destination_start": effective_start,
             "checkpoint_start": start,
+            "recompute_until": chunk.recompute_until,
             "length": chunk.output_length - (effective_start - start),
         }
 
@@ -2622,7 +2629,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context.kvb_gdn_cache_write_limits = {}
         context.kvb_recompute_states = {}
         context.kvb_recompute_targets = {}
-        context.kvb_recompute_enabled = self.kvb_recompute_tokens > 0
         context.kvb_end_prefix_targets = {}
         context.kvb_end_prefix_states = {}
         context.kvb_end_prefix_resumed = set()
