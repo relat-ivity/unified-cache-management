@@ -59,7 +59,7 @@ logger = init_logger(__name__)
 MIN_CHUNK_LEN = 512
 MAX_CLUSTER_NUM = 100000
 KVB_CACHE_FORMAT = b"UCM_KVB_ALL_V091_FP32_CHECKPOINTS"
-END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V2"
+END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V1"
 END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
 KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V1"
@@ -70,15 +70,6 @@ def validate_kvb_recompute_tokens(value):
     if type(value) is not int or value < 0:
         raise ValueError("kvb_recompute_tokens must be a non-negative integer")
     return value
-
-
-def record_first_reused_tokens(first_reused_tokens, inputs, masks):
-    """Keep the earliest historical K/V token across successful prefill steps."""
-    for index, mask in masks.items():
-        if mask.any():
-            rid = inputs["request_ids"][index]
-            first = inputs["positions"][index] + int(mask.argmax())
-            first_reused_tokens[rid] = min(first_reused_tokens.get(rid, first), first)
 
 
 @dataclass(frozen=True)
@@ -1147,7 +1138,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_next_step_fa_cache = {}
         self.kvb_fa_cache = {}
         self._kvb_fa_context = None
-        self._first_reused_tokens: dict[str, int] = {}
         self._kvb_restored_cross_step_states = {}
         self.rotary_emb_3d = None
         self._kvb_processed_metadata = None
@@ -1172,6 +1162,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         tuple(tensor.shared_by)
                         for tensor in kv_cache_config.kv_cache_tensors
                     ),
+                    *((KVB_RECOMPUTE_CHECKPOINT, self.kvb_recompute_tokens)
+                      if self.kvb_recompute_tokens else ()),
                 )
             )
 
@@ -2128,10 +2120,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         metadata = self._get_connector_metadata()
         self._save_prefix(metadata)
         context = self._kvb_fa_context
-        inputs = getattr(context, "kvb_gdn_inputs", None)
-        if inputs is not None:
-            # GDN skips are a subset of the accepted FA reuse mask.
-            record_first_reused_tokens(self._first_reused_tokens, inputs, context.compute_masks)
         self._save_recompute_checkpoints(metadata, context)
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
@@ -2145,17 +2133,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             states = captured.get(rid, {})
             failed = self._connector_worker_meta.load_failed_reqs
             ready = states.keys() == state_layers and rid not in failed
-            first_reused = self._first_reused_tokens.get(rid)
-            clean_prefix = first_reused is None or point.tokens <= first_reused
-            agreed_clean, agreed_ready = self._get_tp_agreed_reuse_flags([clean_prefix, ready])
-            if not agreed_clean:
-                if self.tp_rank % self.tp_size == 0:
-                    logger.info(
-                        "KVB END save skipped request=%s tokens=%d reason=chunk_reuse first_reused_token=%s",
-                        rid, point.tokens, first_reused,
-                    )
-                continue
-            if not agreed_ready:
+            if not self._get_tp_agreed_reuse_flags([ready])[0]:
                 logger.info(
                     "KVB END save skipped request=%s tokens=%d reason=tp_state_not_ready "
                     "tp_rank=%d local_ready=%s missing_layers=%s prefix_load_failed=%s",
@@ -2988,7 +2966,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """删除已结束请求的跨步状态，再收集父类传输完成信息。"""
         for rid in finished_req_ids:
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
-            self._first_reused_tokens.pop(rid, None)
         sending, receiving = super().get_finished(finished_req_ids)
         if self._end_prefix_results:
             receiving = set(receiving or ()) | self._end_prefix_results.keys()
