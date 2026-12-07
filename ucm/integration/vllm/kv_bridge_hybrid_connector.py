@@ -1148,6 +1148,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_recompute_tokens = validate_kvb_recompute_tokens(
             self.launch_config.get("kvb_recompute_tokens", DEFAULT_KVB_RECOMPUTE_TOKENS)
         )
+        self._rank0_checkpoint_hasher = (
+            self.request_hasher
+            if role == KVConnectorRole.SCHEDULER or self.tp_rank % self.tp_size == 0
+            else RequestHasher(vllm_config, 0)
+        )
 
         padding = self.launch_config.get("padding_config") or {}
         end = padding.get("chunk_end_token_id", -1)
@@ -1883,7 +1888,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
 
     def _recompute_checkpoint_key(self, block_key, offset):
-        return self.request_hasher((KVB_RECOMPUTE_CHECKPOINT, block_key, offset))
+        # The scheduler publishes rank-0 keys. Workers rebuilding them from
+        # source blocks must use the same hash before applying TP scoping.
+        return self._rank0_checkpoint_hasher((KVB_RECOMPUTE_CHECKPOINT, block_key, offset))
+
+    def _recompute_checkpoint_store_key(self, key):
+        return self.request_hasher(key) if self.tp_rank % self.tp_size else key
 
     def _recompute_checkpoint_plan(self, request, start, end):
         cluster = getattr(request, "new_kv_cluster", None)
@@ -2126,7 +2136,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     staging.tensor_view(state)[slot].copy_(states[name])
                 ptrs.append(staging.extract_block_addrs([slot], gid)[0])
                 request_keys[rid].add(key)
-                keys.append(key if self.tp_rank % self.tp_size == 0 else self.request_hasher(key))
+                keys.append(self._recompute_checkpoint_store_key(key))
             event = self._get_dump_event_handle()
             try:
                 task = self._rank_consistency.submit_dump(
@@ -2303,7 +2313,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             slot = count + index
             if slot >= self.kv_cache_layout_kvb.load_num_blocks:
                 break
-            cut_keys.append(key if self.tp_rank % self.tp_size == 0 else self.request_hasher(key))
+            cut_keys.append(self._recompute_checkpoint_store_key(key))
             cut_ptrs.append(self.kv_cache_layout_kvb.extract_block_addrs([slot], gid)[0])
             cut_pending.append((rid, job_index, gid, slot))
         cut_task = None
