@@ -62,8 +62,9 @@ KVB_CACHE_FORMAT = b"UCM_KVB_ALL_V091_FP32_CHECKPOINTS"
 END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V1"
 END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
-KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V1"
-KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START"
+# Older mixed decode/prefill requests could publish an invalid cut checkpoint.
+KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V2"
+KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START_V3"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 8
 
 
@@ -781,6 +782,24 @@ def build_step_mamba_chunk_metadata(
                 build_step_chunk_metadata([chunk], target, last, block_size, source_aligned=True)
             )
     return result
+
+
+def kvb_fa_reuse_ranges(first, last, recompute_block_end, position, gdn_mask):
+    """Keep fresh FA K/V wherever GDN recomputes the block containing the cut."""
+    if recompute_block_end is None or first >= recompute_block_end:
+        return [(first, last)]
+    head_end = min(last, recompute_block_end)
+    ready = gdn_mask[first - position : head_end - position]
+    if ready.all():
+        return [(first, last)]
+    edges = np.flatnonzero(np.diff(ready, prepend=0, append=0))
+    ranges = [(first + int(a), first + int(b)) for a, b in zip(edges[::2], edges[1::2])]
+    if head_end < last:
+        if ranges and ranges[-1][1] == head_end:
+            ranges[-1] = (ranges[-1][0], last)
+        else:
+            ranges.append((head_end, last))
+    return ranges
 
 
 def denoise_gdn(states, g, initial_state=None):
@@ -2097,6 +2116,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         pages = [page for page, accepted in zip(pages, ready) if accepted]
         for start in range(0, len(pages), staging.load_num_blocks):
             batch = pages[start : start + staging.load_num_blocks]
+            started = time.perf_counter()
             ptrs, keys, request_keys = [], [], defaultdict(set)
             for slot, (rid, gid, key, names, states) in enumerate(batch):
                 for col in staging.layout.group_columns[gid]:
@@ -2119,6 +2139,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 if event:
                     self.device.destroy_event_handle(event)
                 self._rank_consistency.finish_dump(set(request_keys))
+            logger.debug(
+                "KVB RECOMPUTE checkpoint save pages=%d elapsed_ms=%.2f",
+                len(batch), (time.perf_counter() - started) * 1000,
+            )
 
     def wait_for_save(self):
         if not self._connector_metadata:
@@ -2202,8 +2226,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         jobs = []
         cut_jobs = []
         self._recompute_loads = {}
+        inputs = getattr(forward_context, "kvb_gdn_inputs", None)
+        cut_windows = {}
+        if inputs is not None and getattr(forward_context, "kvb_gdn_allow_reuse", True):
+            starts = inputs["query_start_loc"]
+            cut_windows = {
+                rid: (position, position + starts[i + 1] - starts[i])
+                for i, (rid, position) in enumerate(zip(inputs["request_ids"], inputs["positions"]))
+            }
         count = 0
         for request_id, request in metadata.request_meta.items():
+            cut_window = cut_windows.get(request_id)
             for chunk_index, chunk in enumerate(
                 [
                     *getattr(request, "load_chunk_meta", []),
@@ -2218,7 +2251,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     first = chunk.destination_start + chunk.output_offset
                     offset = chunk.recompute_until - first
                     if (
-                        len(request.load_chunk_meta) <= chunk_index
+                        cut_window is not None and cut_window[0] <= chunk.recompute_until < cut_window[1]
+                        and len(request.load_chunk_meta) <= chunk_index
                         < len(request.load_chunk_meta) + len(request.mamba_load_chunk_meta)
                         and 0 < offset < group.block_size
                     ):
@@ -2264,23 +2298,18 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     exc,
                 )
         cut_pending, cut_ptrs, cut_keys = [], [], []
-        cut_context = defaultdict(list)
+        cut_started = time.perf_counter() if cut_jobs else None
         for index, (rid, job_index, gid, key) in enumerate(cut_jobs):
             slot = count + index
             if slot >= self.kv_cache_layout_kvb.load_num_blocks:
                 break
             cut_keys.append(key if self.tp_rank % self.tp_size == 0 else self.request_hasher(key))
-            cut_context[rid].append(key)
             cut_ptrs.append(self.kv_cache_layout_kvb.extract_block_addrs([slot], gid)[0])
             cut_pending.append((rid, job_index, gid, slot))
         cut_task = None
         if cut_pending:
-            try:
-                cut_task = self._rank_consistency.submit_load(
-                    self.store, cut_context, cut_keys, [0] * len(cut_keys), np.asarray(cut_ptrs),
-                )
-            except Exception:  # noqa: BLE001 - optional sidecars
-                pass
+            cut_ptrs = np.asarray(cut_ptrs)
+            cut_task = self._submit_optional_recompute_load(cut_keys, cut_ptrs)
         completed = []
         # 即使其他组失败，也必须等待每个已提交任务结束。
         for job, task in pending:
@@ -2293,15 +2322,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     "KVB wait failed for %s chunk %s: %s", job[0], job[1], exc
                 )
         if cut_pending:
-            ready = cut_task is not None
-            if cut_task is not None:
-                try:
-                    self._rank_consistency.wait_load(cut_task)
-                except Exception:  # noqa: BLE001 - optional sidecars
-                    ready = False
-            if self._get_tp_agreed_reuse_flags([ready])[0]:
-                for rid, job_index, gid, slot in cut_pending:
-                    self._recompute_loads[rid, job_index, gid] = slot
+            self._recompute_loads = self._finish_recompute_loads(cut_task, cut_pending, cut_keys, cut_ptrs)
+        if cut_started is not None:
+            logger.debug(
+                "KVB RECOMPUTE checkpoint load requested_pages=%d loaded_pages=%d elapsed_ms=%.2f",
+                len(cut_jobs), len(self._recompute_loads), (time.perf_counter() - cut_started) * 1000,
+            )
         # 同一 chunk 任一组失败，就跳过该 chunk 的所有加载后处理。
         for job in completed:
             if (job[0], job[1]) in failed:
@@ -2314,6 +2340,39 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     "KVB postprocess failed for %s chunk %s: %s", job[0], job[1], exc
                 )
         self._prepare_reuse_masks_and_metadata(forward_context, metadata, failed)
+
+    def _submit_optional_recompute_load(self, scoped_keys, pointers):
+        # Optional pages use separate keys and a local fallback. Keep their
+        # misses out of normal prefix load recovery and tracking.
+        try:
+            return self.store.load_data(scoped_keys, [0] * len(scoped_keys), pointers)
+        except Exception:  # noqa: BLE001 - optional sidecars use the source block fallback
+            return None
+
+    def _wait_optional_recompute_load(self, task):
+        if task is None:
+            return False
+        try:
+            self.store.wait(task)
+        except Exception:  # noqa: BLE001 - optional sidecars use the source block fallback
+            return False
+        return True
+
+    def _finish_recompute_loads(self, batch_task, pending, scoped_keys, pointers):
+        ready = [self._wait_optional_recompute_load(batch_task)] * len(pending)
+        if len(pending) > 1 and not ready[0]:
+            # Only ranks with a failed batch retry. Keep the original order
+            # for the single TP agreement on per-page readiness.
+            tasks = [
+                self._submit_optional_recompute_load([key], pointers[i : i + 1])
+                for i, key in enumerate(scoped_keys)
+            ]
+            ready = [self._wait_optional_recompute_load(task) for task in tasks]
+        return {
+            (rid, job_index, gid): slot
+            for accepted, (rid, job_index, gid, slot) in zip(self._get_tp_agreed_reuse_flags(ready), pending)
+            if accepted
+        }
 
     def _copy_temp_to_kvcaches(
         self, job, forward_context: "ForwardContext" = None
@@ -2399,8 +2458,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         ]
         g_view = self.kv_cache_layout_kvb.tensor_view(g)[ids[0] : ids[-1] + 1]
         preceding = int(group.has_previous_state)
-        initial = state_view[0] if preceding else None
-        clean = denoise_gdn(state_view[preceding:], g_view[preceding:], initial)
         first = chunk.output_offset // group.block_size
         last = first + chunk.output_length // group.block_size
         if group.source_offset or chunk.output_offset % group.block_size:
@@ -2409,17 +2466,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             raise ValueError("GDN reuse must cover complete blocks")
         # 排除前置 checkpoint，并截出当前输出段的原始 g。
         selected_g = g_view[preceding + first : preceding + last]
-        if (
-            selected_g.shape[0] != last - first
-            or clean[first:last].shape[0] != last - first
-        ):
+        source_states = state_view[preceding + first : preceding + last]
+        if selected_g.shape[0] != last - first or source_states.shape[0] != last - first:
             raise ValueError("GDN staging does not cover the requested checkpoints")
-        log_decay = selected_g.float().sum(dim=1).cumsum(dim=0)
-        # 从区间中部开始时扣除前段贡献，新入口只乘本段累计衰减。
-        selected_clean = clean[first:last]
-        if first:
-            decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (clean.ndim - 2)))
-            selected_clean = selected_clean - decay * clean[first - 1]
         start = chunk.destination_start + chunk.output_offset
         block_start = start // group.block_size
         slots = request.group_vllm_block_ids[group.group_id][
@@ -2439,15 +2488,24 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             suffix_g = selected_g.reshape(-1, selected_g.shape[-1])[offset:]
             cut_state = self.kv_cache_layout_kvb.tensor_view(state)[cut_slot]
             log_decay = suffix_g.float().cumsum(dim=0)[group.block_size - offset - 1 :: group.block_size]
-            decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (clean.ndim - 2)))
-            selected_clean = state_view[preceding + first : preceding + last].float() - decay * cut_state
+            decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (source_states.ndim - 2)))
+            selected_clean = source_states.float() - decay * cut_state
             selected_g = suffix_g
             effective_start += offset
+        else:
+            initial = state_view[0] if preceding else None
+            clean = denoise_gdn(state_view[preceding:], g_view[preceding:], initial)
+            log_decay = selected_g.float().sum(dim=1).cumsum(dim=0)
+            # 从区间中部开始时扣除前段贡献，新入口只乘本段累计衰减。
+            selected_clean = clean[first:last]
+            if first:
+                decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (clean.ndim - 2)))
+                selected_clean = selected_clean - decay * clean[first - 1]
         # states 用于组合，source_states 用于非对齐槽位保存，g 按目标 token 写回。
         self.kvb_denoised_states[(request_id, chunk_index, name)] = {
             "chunk_hash": chunk.chunk_hash,
             "states": selected_clean,
-            "source_states": state_view[preceding + first : preceding + last],
+            "source_states": source_states,
             "log_decay": log_decay,
             "conv": conv_view[preceding + first : preceding + last],
             "g": selected_g,
@@ -2732,21 +2790,21 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     and span["value"].shape == span["key"].shape
                     for span in payload.values()
                 )
-                fa_candidates.append((rid, index, first, last, payload))
+                cut = chunk.recompute_until
+                block_offset = (cut - chunk.destination_start) % block_size if cut > chunk.destination_start else 0
+                recompute_block_end = cut + block_size - block_offset if block_offset else None
+                fa_candidates.append((rid, index, first, last, payload, recompute_block_end))
                 ready.append(bool(valid))
+        admitted_fa = []
         if ready:
-            for accepted, (rid, index, first, last, payload) in zip(
-                self._get_tp_agreed_reuse_flags(ready), fa_candidates
-            ):
+            for accepted, candidate in zip(self._get_tp_agreed_reuse_flags(ready), fa_candidates):
                 if accepted:
+                    _, index, first, last, _, _ = candidate
+                    # Provisional FA coverage is used to admit GDN spans.
+                    # Publish the actual K/V ranges once those masks are final.
                     offset = first - inputs["positions"][index]
                     context.compute_masks[index][offset : offset + last - first] = 1
-                    for name, span in payload.items():
-                        context.kvb_fa_reuse.setdefault(name, {}).setdefault(rid, []).append({
-                            "start": first,
-                            "key": span["key"][:last - first],
-                            "value": span["value"][:last - first],
-                        })
+                    admitted_fa.append(candidate)
 
         # 禁止新增复用时也必须消费已提交状态，保证状态与 token 位置一致。
         self._restore_cross_step_states(context, metadata, names, fa_ids, block_size)
@@ -2918,8 +2976,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         valid = False
                 candidates.append((rid, index, first, last, payload))
                 ready.append(bool(valid))
-        if not ready:
-            return
         # 同一请求的重叠 GDN 区间全部拒绝，避免重复推进 recurrent state。
         windows = defaultdict(list)
         for i, ((rid, _index, first, last, _payload), valid) in enumerate(
@@ -2930,9 +2986,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     if first < other_last and other_first < last:
                         ready[i] = ready[other] = False
                 windows[rid].append((first, last, i))
-        for accepted, (rid, index, first, last, payload) in zip(
-            self._get_tp_agreed_reuse_flags(ready), candidates
-        ):
+        agreed = self._get_tp_agreed_reuse_flags(ready) if ready else ()
+        for accepted, (rid, index, first, last, payload) in zip(agreed, candidates):
             if not accepted:
                 continue
             offset = first - inputs["positions"][index]
@@ -2944,6 +2999,34 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 context.kvb_gdn_meta.setdefault(name, {}).setdefault(rid, []).append(
                     span
                 )
+
+        if admitted_fa:
+            carried_fa = context.kvb_fa_reuse
+            context.kvb_fa_reuse = {}
+            for rid, index, first, last, payload, recompute_block_end in admitted_fa:
+                position = inputs["positions"][index]
+                gdn_mask = context.kvb_gdn_masks[index]
+                ranges = kvb_fa_reuse_ranges(first, last, recompute_block_end, position, gdn_mask)
+                if ranges != [(first, last)]:
+                    head = slice(first - position, min(last, recompute_block_end) - position)
+                    context.compute_masks[index][head] = gdn_mask[head]
+                    if context.kvb_reuse_log_rank == 0:
+                        logger.debug(
+                            "KVB RECOMPUTE FA fallback request=%s fresh_tokens=%d",
+                            rid, last - first - sum(b - a for a, b in ranges),
+                        )
+                for name, span in payload.items():
+                    if ranges:
+                        context.kvb_fa_reuse.setdefault(name, {}).setdefault(rid, []).extend(
+                            {"start": a, "key": span["key"][a - first : b - first],
+                             "value": span["value"][a - first : b - first]}
+                            for a, b in ranges
+                        )
+            # Carried FA was already accepted with its GDN continuation and
+            # keeps precedence if its payload overlaps a fresh candidate.
+            for name, requests in carried_fa.items():
+                for rid, spans in requests.items():
+                    context.kvb_fa_reuse.setdefault(name, {}).setdefault(rid, []).extend(spans)
 
     def clear_connector_metadata(self):
         # 后处理算子可能仍引用临时视图，等待设备执行完成后再清理。
