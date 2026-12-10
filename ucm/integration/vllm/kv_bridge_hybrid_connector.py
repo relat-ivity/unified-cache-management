@@ -69,7 +69,7 @@ KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START_V3"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 8
 DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO = 0.15
 KVB_SELECTIVE_INITIAL_EXTRA_RATIO = 0.10
-KVB_SELECTIVE_POLICY = b"UCM_KVB_SELECTIVE_PER_FA_EXACT_END_V2"
+KVB_SELECTIVE_POLICY = b"UCM_KVB_SELECTIVE_PER_FA_END_V3"
 KVB_SELECTIVE_DENSE_LAYERS = 4
 
 
@@ -797,9 +797,17 @@ def trim_selective_fa_step(chunk):
     )
 
 
-def selective_end_prefix_is_exact(point, fa_chunks):
-    """Only publish END before any cross-chunk candidate can affect its state."""
-    return all(point.tokens <= max(chunk.destination_start, chunk.recompute_until) for chunk in fa_chunks)
+def selective_end_prefix_has_cross_boundary_scores(point, step_chunks):
+    """Check whether this step ranks candidates before and after END together."""
+    has_prefix = has_suffix = False
+    for chunk in step_chunks:
+        first = chunk.destination_start + chunk.output_offset
+        last = first + chunk.output_length
+        has_prefix |= first < point.tokens
+        has_suffix |= point.tokens < last
+        if has_prefix and has_suffix:
+            return True
+    return False
 
 
 def build_step_mamba_chunk_metadata(
@@ -1512,8 +1520,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """构建当前 cluster，并与最佳历史 cluster 检查 FA、Mamba 命中。"""
         if _request_has_extra_hash_semantics(request):
             return None, [], []
+        tokens = request.all_token_ids
+        if getattr(self, "kvb_selective_layers", None) and len(tokens) > request.num_prompt_tokens:
+            # On a replay, generated ENDs must not influence which source supplies
+            # the prompt's candidate K/V or its reusable END snapshot.
+            tokens = tokens[:request.num_prompt_tokens]
         info, best_id = self._process_req(
-            request.all_token_ids, group_block_ids, prefix_hit_len, request.request_id
+            tokens, group_block_ids, prefix_hit_len, request.request_id
         )
         if info is None:
             return None, [], []
@@ -1974,9 +1987,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             save_point = None
         if (
             save_point is not None and selective and self.kvb_selective_recompute_ratio < 1
-            and not selective_end_prefix_is_exact(save_point, req_meta.load_chunk_meta)
+            and selective_end_prefix_has_cross_boundary_scores(save_point, chunks)
         ):
-            logger.info("KVB END skip save request=%s tokens=%d reason=selective_prefix", request_id, save_point.tokens)
+            logger.info(
+                "KVB END skip save request=%s tokens=%d reason=selective_scores_cross_end",
+                request_id, save_point.tokens,
+            )
             save_point = None
         return KVBRequestDispatchMeta(
             load_block_ids=(load_ucm_ids, load_vllm_ids),
