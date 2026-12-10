@@ -69,7 +69,7 @@ KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START_V3"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 8
 DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO = 0.15
 KVB_SELECTIVE_INITIAL_EXTRA_RATIO = 0.10
-KVB_SELECTIVE_POLICY = b"UCM_KVB_SELECTIVE_PER_FA_V1"
+KVB_SELECTIVE_POLICY = b"UCM_KVB_SELECTIVE_PER_FA_EXACT_END_V2"
 KVB_SELECTIVE_DENSE_LAYERS = 4
 
 
@@ -350,11 +350,18 @@ class RotaryEmbedding3D:
             self.dtype
         )
 
-    def _get_cos_sin(self, delta_positions):
+    def _get_cos_sin(self, delta_positions, device):
         """查询相对位置的 cos/sin，并通过 sin 符号支持负向位移。"""
-        if self.cos_sin_cached.device != delta_positions.device:
-            self.device = delta_positions.device
+        if self.cos_sin_cached.device != device:
+            self.device = device
             self.cos_sin_cached = self.cos_sin_cached.to(self.device)
+        if isinstance(delta_positions, int):
+            # A whole KVB span has one host-known offset. Use a single phase row.
+            offset = abs(delta_positions)
+            if offset >= len(self.cos_sin_cached):
+                self._build_cache(offset + 1)
+            cos, sin = self.cos_sin_cached[offset].chunk(2, dim=-1)
+            return cos, -sin if delta_positions < 0 else sin
         abs_positions = delta_positions.abs()
         if abs_positions.numel():
             required = int(abs_positions.max()) + 1
@@ -372,12 +379,13 @@ class RotaryEmbedding3D:
         """按 token 位置差旋转 K，key 形状为 [..., heads, dim]。"""
         if self.head_dim > key.shape[-1]:
             raise ValueError("rotary dimension exceeds key head dimension")
-        if delta_positions.dtype not in (torch.int32, torch.int64):
-            raise TypeError("RoPE relative positions must be integer tensors")
-        delta_positions = delta_positions.to(device=key.device, dtype=torch.long)
+        if not isinstance(delta_positions, int):
+            if delta_positions.dtype not in (torch.int32, torch.int64):
+                raise TypeError("RoPE relative positions must be integers")
+            delta_positions = delta_positions.to(device=key.device, dtype=torch.long)
         orig_dtype = key.dtype
         key_f32 = key[..., : self.head_dim].float()
-        cos, sin = self._get_cos_sin(delta_positions)
+        cos, sin = self._get_cos_sin(delta_positions, key.device)
         cos, sin = cos.float(), sin.float()
         x1, x2 = key_f32.chunk(2, dim=-1)
         o1 = x1 * cos - x2 * sin
@@ -769,6 +777,29 @@ def build_step_chunk_metadata(
             )
         )
     return result
+
+
+def trim_selective_fa_step(chunk):
+    """Load only the source pages intersecting the scheduled FA token span."""
+    output_offset = chunk.output_offset
+    groups = []
+    for group in chunk.groups:
+        first, offset = divmod(group.source_offset + output_offset, group.block_size)
+        page_count = (offset + chunk.output_length + group.block_size - 1) // group.block_size
+        groups.append(replace(group, block_ids=group.block_ids[first : first + page_count], source_offset=offset))
+    return replace(
+        chunk,
+        source_start=chunk.source_start + output_offset,
+        destination_start=chunk.destination_start + output_offset,
+        length=chunk.output_length,
+        groups=tuple(groups),
+        output_offset=0,
+    )
+
+
+def selective_end_prefix_is_exact(point, fa_chunks):
+    """Only publish END before any cross-chunk candidate can affect its state."""
+    return all(point.tokens <= max(chunk.destination_start, chunk.recompute_until) for chunk in fa_chunks)
 
 
 def build_step_mamba_chunk_metadata(
@@ -1176,6 +1207,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             )
         )
         self.kvb_selective_layers, self.kvb_selective_ratios = self._get_selective_layer_plan()
+        logger.info(
+            "KVB CONFIG role=%s head_recompute_tokens=%d selective_ratio=%g selective_layers=%d",
+            role, self.kvb_recompute_tokens, self.kvb_selective_recompute_ratio, len(self.kvb_selective_layers),
+        )
         self._rank0_checkpoint_hasher = (
             self.request_hasher
             if role == KVConnectorRole.SCHEDULER or self.tp_rank % self.tp_size == 0
@@ -1547,9 +1582,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         elif meta.cache_write_limit is not None:
             meta.cache_write_limit = limit_kvb_cache_writes(request, num_computed_tokens + matched)
         if not meta.load_chunk_meta and not meta.mamba_load_chunk_meta:
-            logger.info(
-                "KVB REUSE request=%s fa_blocks=0 mamba_blocks=0", request.request_id
-            )
+            logger.info("KVB CHUNK MISS request=%s", request.request_id)
         # chunk 命中仅生成候选，不增加 scheduler 认为已计算的 token 数。
         return matched, async_load
 
@@ -1905,6 +1938,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             getattr(req_meta, "load_chunk_meta", []), step_start, min(step_end, logits_limit), 1,
             honor_recompute=True,
         )
+        selective = bool(getattr(self, "kvb_selective_layers", None))
+        if selective:
+            chunks = [trim_selective_fa_step(chunk) for chunk in chunks]
         mamba_chunks = build_step_mamba_chunk_metadata(
             getattr(req_meta, "mamba_load_chunk_meta", []),
             step_start,
@@ -1935,6 +1971,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         save_point = req_meta.end_prefix_save
         if save_point is not None and not step_start < save_point.tokens <= step_end:
+            save_point = None
+        if (
+            save_point is not None and selective and self.kvb_selective_recompute_ratio < 1
+            and not selective_end_prefix_is_exact(save_point, req_meta.load_chunk_meta)
+        ):
+            logger.info("KVB END skip save request=%s tokens=%d reason=selective_prefix", request_id, save_point.tokens)
             save_point = None
         return KVBRequestDispatchMeta(
             load_block_ids=(load_ucm_ids, load_vllm_ids),
@@ -2508,10 +2550,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 raise ValueError("KVB source range outside loaded K/V")
             # K 按目标减源的位置差旋转，V 保留原值。
             if chunk.shift:
-                delta_positions = torch.full(
-                    (length,), chunk.shift, dtype=torch.long, device=key.device
-                )
-                src_k = self.rotary_emb_3d.shift(src_k, delta_positions)
+                src_k = self.rotary_emb_3d.shift(src_k, int(chunk.shift))
             # 拥有独立副本，禁止提前按整块覆盖目标缓存；FA 在投影后合并。
             src_k, src_v = src_k.clone(), src_v.clone()
             if is_next_step_fa_chunk:
@@ -2882,12 +2921,15 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             for g in self._kv_cache_config.kv_cache_groups
             if _is_mamba_all_group(g.kv_cache_spec)
         )
-        context.kvb_reuse_block_size = block_size
+        context.kvb_selective_target_ratio = getattr(self, "kvb_selective_recompute_ratio", None)
         context.kvb_reuse_log_rank = getattr(self, "tp_rank", 0) % getattr(self, "tp_size", 1)
         context.kvb_reuse_request_ids = {
             rid for rid, request in metadata.request_meta.items()
             if getattr(request, "load_chunk_meta", ())
             or getattr(request, "mamba_load_chunk_meta", ())
+            or getattr(request, "end_prefix_resumed", False)
+            or getattr(request, "end_prefix_save", None) is not None
+            or getattr(request, "private_prefill", False)
             or rid in self.kvb_cross_step_states
         }
         fa_candidates, ready = [], []
