@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.forward_context import ForwardContext
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -66,12 +67,33 @@ END_PREFIX_LOAD_ADMISSION = 1
 KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V2"
 KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START_V3"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 8
+DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO = 0.15
+KVB_SELECTIVE_INITIAL_EXTRA_RATIO = 0.10
+KVB_SELECTIVE_POLICY = b"UCM_KVB_SELECTIVE_PER_FA_V1"
+KVB_SELECTIVE_DENSE_LAYERS = 4
 
 
 def validate_kvb_recompute_tokens(value):
     if type(value) is not int or value < 0:
         raise ValueError("kvb_recompute_tokens must be a non-negative integer")
     return value
+
+
+def validate_kvb_selective_recompute_ratio(value):
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError("kvb_selective_recompute_ratio must be a number in [0, 1]")
+    return float(value)
+
+
+def kvb_selective_fa_ratios(fa_layers, layer_count, target):
+    """Schedule each FA's keep budget as a fraction of the initial candidates."""
+    ordered = sorted(fa_layers, key=fa_layers.__getitem__)
+    rounds = sum(fa_layers[name] < layer_count - 1 for name in ordered)
+    extra = min(KVB_SELECTIVE_INITIAL_EXTRA_RATIO, 1 - target)
+    return {
+        name: target + extra * max(rounds - 1 - i, 0) / max(rounds - 1, 1)
+        for i, name in enumerate(ordered)
+    }
 
 
 def full_source_block_range(start, length, block_size):
@@ -1148,6 +1170,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_recompute_tokens = validate_kvb_recompute_tokens(
             self.launch_config.get("kvb_recompute_tokens", DEFAULT_KVB_RECOMPUTE_TOKENS)
         )
+        self.kvb_selective_recompute_ratio = validate_kvb_selective_recompute_ratio(
+            self.launch_config.get(
+                "kvb_selective_recompute_ratio", DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO
+            )
+        )
+        self.kvb_selective_layers, self.kvb_selective_ratios = self._get_selective_layer_plan()
         self._rank0_checkpoint_hasher = (
             self.request_hasher
             if role == KVConnectorRole.SCHEDULER or self.tp_rank % self.tp_size == 0
@@ -1197,6 +1225,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     ),
                     *((KVB_RECOMPUTE_POLICY, self.kvb_recompute_tokens)
                       if self.kvb_recompute_tokens else ()),
+                    *((KVB_SELECTIVE_POLICY, self.kvb_selective_recompute_ratio)
+                      if self.kvb_selective_layers else ()),
                 )
             )
 
@@ -1206,6 +1236,43 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             "ready" if self.chunk_end_token_ids else "no_end_token_ids",
             sorted(self.chunk_end_token_ids),
         )
+
+    def _get_selective_layer_plan(self):
+        """Select the hybrid layout whose decoder supports compact token execution."""
+        ratio = self.kvb_selective_recompute_ratio
+        model_type = getattr(self.hf_text_config, "model_type", "")
+        parallel = self.vllm_config.parallel_config
+        passes = getattr(self.vllm_config.compilation_config, "pass_config", None)
+        if (
+            not ratio or not model_type.startswith("qwen3_5")
+            or self.vllm_config.speculative_config is not None
+            or getattr(parallel, "enable_expert_parallel", False)
+            or getattr(parallel, "enable_dbo", False)
+            or getattr(passes, "enable_sp", False)
+            or any(getattr(parallel, field, 1) != 1 for field in (
+                "pipeline_parallel_size", "data_parallel_size",
+                "prefill_context_parallel_size", "decode_context_parallel_size",
+            ))
+        ):
+            return {}, {}
+        specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        layers = {name: extract_layer_index(name) for name in specs}
+        fa_layers = {
+            name: index for name, index in layers.items()
+            if isinstance(specs[name][0], FullAttentionSpec)
+        }
+        layer_count = self.hf_text_config.num_hidden_layers
+        if (
+            sorted(layers.values()) != list(range(layer_count))
+            or not fa_layers or min(fa_layers.values()) != KVB_SELECTIVE_DENSE_LAYERS - 1
+            or layer_count <= KVB_SELECTIVE_DENSE_LAYERS
+            or any(
+                not isinstance(specs[name][0], MambaSpec)
+                for name, index in layers.items() if index < KVB_SELECTIVE_DENSE_LAYERS - 1
+            )
+        ):
+            return {}, {}
+        return layers, kvb_selective_fa_ratios(fa_layers, layer_count, ratio)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """注册正常缓存，并建立 chunk 临时布局和 FP32 RoPE 修正缓存。"""
@@ -1584,6 +1651,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 continue
             recompute_until = dst + recompute if recompute else 0
             fa_hits.append(LoadChunkMeta(key, src, dst, length, groups, recompute_until=recompute_until))
+            if getattr(self, "kvb_selective_layers", None):
+                # Selective GDN carries the new recurrent state across skipped tokens.
+                continue
             # GDN 只取 FA 成功范围内的完整源 blocks，目标位置可以带块内偏移。
             first = src + recompute // self.block_size * self.block_size
             last = src + length
@@ -2596,6 +2666,49 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             for name in fa_names
         )
 
+    def _prepare_selective_reuse(self, context, admitted_fa, gdn_names):
+        """Publish historical FA KV and its candidate positions for this forward."""
+        if not admitted_fa:
+            return
+        metadata = context.attn_metadata
+        ready = bool(gdn_names) and all(
+            getattr(metadata.get(name), "is_all_mode", False)
+            and getattr(metadata[name], "spec_state_indices_tensor", None) is None
+            and name in self.kv_caches and len(self.kv_caches[name]) == 3
+            for name in gdn_names
+        )
+        if not self._get_tp_agreed_reuse_flags([ready])[0]:
+            return
+
+        inputs = context.kvb_gdn_inputs
+        masks, payload = {}, defaultdict(lambda: defaultdict(list))
+        overlapping = set()
+        for rid, index, first, last, layer_spans, _ in admitted_fa:
+            offset = first - inputs["positions"][index]
+            length = last - first
+            mask = masks.setdefault(index, [False] * len(context.compute_masks[index]))
+            if any(mask[offset : offset + length]):
+                overlapping.add(index)
+                continue
+            mask[offset : offset + length] = [True] * length
+            for name, span in layer_spans.items():
+                payload[name][rid].append({
+                    "start": first, "key": span["key"][:length],
+                    "value": span["value"][:length],
+                })
+        for index in overlapping:
+            masks.pop(index)
+            for requests in payload.values():
+                requests.pop(inputs["request_ids"][index], None)
+        if masks:
+            context.kvb_selective = {
+                "layers": self.kvb_selective_layers,
+                "ratios": self.kvb_selective_ratios,
+                "candidates": masks,
+                "payload": payload,
+                "masks": None,
+            }
+
     def _restore_cross_step_states(self, context, metadata, names, fa_ids, block_size):
         """恢复已提交跨步状态及预留 FA 缓存，发布本 step 的前缀复用信息。"""
         inputs = context.kvb_gdn_inputs
@@ -2693,6 +2806,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if context is None:
             return
         context.kvb_fa_reuse = {}
+        context.kvb_selective = None
         self._kvb_fa_context = context
         context.kvb_gdn_cache_write_limits = {}
         context.kvb_recompute_states = {}
@@ -2753,6 +2867,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         fa_supported = all(name in self.kv_caches for name in fa_names)
         fa_supported = fa_supported and self._fa_reuse_supported(context, fa_names)
         allow_reuse = allow_reuse and fa_supported
+        selective = bool(getattr(self, "kvb_selective_layers", None))
+        if selective:
+            allow_reuse = allow_reuse and not (
+                getattr(context, "flash_comm_v1_enabled", False)
+                or getattr(context, "flashcomm_v2_enabled", False)
+            )
         state_ids = set(range(len(self._kv_cache_config.kv_cache_groups))) - fa_ids
         names = [
             name for name, values in specs.items() if isinstance(values[0], MambaSpec)
@@ -2790,6 +2910,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     count = len(context.compute_masks[index])
                     last = min(last, inputs["prompt_lengths"][index] - 1)
                     valid = position <= first < last <= position + count
+                    if selective:
+                        write_limit = context.kvb_gdn_cache_write_limits.get(rid)
+                        valid = valid and write_limit is not None and first >= write_limit
                 payload = {
                     name: getattr(self, "kvb_fa_cache", {}).get((rid, job_index, name))
                     for name in fa_names
@@ -2809,12 +2932,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if ready:
             for accepted, candidate in zip(self._get_tp_agreed_reuse_flags(ready), fa_candidates):
                 if accepted:
-                    _, index, first, last, _, _ = candidate
-                    # Provisional FA coverage is used to admit GDN spans.
-                    # Publish the actual K/V ranges once those masks are final.
-                    offset = first - inputs["positions"][index]
-                    context.compute_masks[index][offset : offset + last - first] = 1
                     admitted_fa.append(candidate)
+                    if not selective:
+                        _, index, first, last, _, _ = candidate
+                        # Provisional FA coverage is used to admit GDN spans.
+                        offset = first - inputs["positions"][index]
+                        context.compute_masks[index][offset : offset + last - first] = 1
+
+        if selective:
+            self._prepare_selective_reuse(context, admitted_fa, names)
+            return
 
         # 禁止新增复用时也必须消费已提交状态，保证状态与 token 位置一致。
         self._restore_cross_step_states(context, metadata, names, fa_ids, block_size)
@@ -3056,6 +3183,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context = getattr(self, "_kvb_fa_context", None)
         if context is not None:
             context.kvb_fa_reuse = {}
+            context.kvb_selective = None
         self._kvb_fa_context = None
         self.kvb_denoised_states.clear()
         self._kvb_processed_metadata = None

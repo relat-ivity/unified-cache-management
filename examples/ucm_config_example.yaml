@@ -11,8 +11,15 @@
 
 # For UCMKvBridgeHybridConnector, recompute this many additional tokens from
 # the first reusable source block of each matched chunk. Set 0 to disable.
-# Missing GDN cut checkpoints fall back to the next source block boundary.
+# If GDN cannot use the cut checkpoint, FA and GDN recompute through the end
+# of that source block.
 kvb_recompute_tokens: 8
+
+# Target fraction of eligible KVB hit tokens carried into deeper Qwen3.5 layers.
+# The first 3 GDN layers and first FA layer compute all scheduled tokens.
+# Each FA layer ranks the candidates it computed and narrows the budget toward
+# this fraction of the original candidates. Set 0 for head-only recompute.
+kvb_selective_recompute_ratio: 0.15
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
