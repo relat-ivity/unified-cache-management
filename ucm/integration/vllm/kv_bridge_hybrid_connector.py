@@ -64,8 +64,8 @@ END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
 # Older mixed decode/prefill requests could publish an invalid cut checkpoint.
 KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V2"
-KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_FROM_REUSE_START_V3"
-DEFAULT_KVB_RECOMPUTE_TOKENS = 8
+KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_PER_SOURCE_BLOCK_V4"
+DEFAULT_KVB_RECOMPUTE_TOKENS = 128
 
 
 def validate_kvb_recompute_tokens(value):
@@ -1470,10 +1470,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if candidates:
             first_reuse = min(chunk.destination_start for chunk in candidates)
             limit = first_reuse // self.block_size * self.block_size
-            if current_platform.device_type == "npu" and len(meta.mamba_load_chunk_meta) == 1:
-                hit = meta.mamba_load_chunk_meta[0]
+            # One logical chunk can now have several block descriptors.
+            mamba = meta.mamba_load_chunk_meta
+            if current_platform.device_type == "npu" and mamba and mamba[0].chunk_hash == mamba[-1].chunk_hash:
                 prefix_end = num_computed_tokens + matched
-                if prefix_end < hit.destination_start and hit.destination_start + hit.length < request.num_prompt_tokens:
+                hit_end = mamba[-1].destination_start + mamba[-1].length
+                if prefix_end < mamba[0].destination_start and hit_end < request.num_prompt_tokens:
                     # Leave the two miss spans free of publishable checkpoints.
                     limit = min(limit, prefix_end // self.block_size * self.block_size)
             meta.cache_write_limit = limit_kvb_cache_writes(request, limit)
@@ -1488,6 +1490,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def get_hit_meta(self, request, new_cluster, best_cluster):
         """检查历史缓存，分别返回 FA 和 GDN 的请求级复用范围。"""
+        block_size = self.block_size
+        recompute = self.kvb_recompute_tokens
+        if recompute >= block_size:
+            return [], []
+
         def lookup(ids):
             """查询连续前缀命中，异常按未命中处理以允许正常计算。"""
             try:
@@ -1523,7 +1530,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 count = (offset + length + bs - 1) // bs
                 # ids 是覆盖源 token 范围的存储 hashes，不是物理 block IDs。
                 ids = hashes[skip : skip + count]
-                previous = group.is_mamba_all and first > 0
+                # A block cut supplies the entry state when recomputing a head.
+                previous = group.is_mamba_all and first > 0 and not recompute
                 if not ids:
                     return 0, ()
                 if previous:
@@ -1563,6 +1571,23 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         fa_groups = [g for g in self.group_manager.groups_by_id if not g.is_mamba_all]
         state_groups = [g for g in self.group_manager.groups_by_id if g.is_mamba_all]
+
+        def append_hits(hits, key, src, dst, length, groups):
+            # Keep the original contiguous descriptors with recomputation disabled.
+            if not recompute:
+                hits.append(LoadChunkMeta(key, src, dst, length, groups))
+                return
+            for index in range(length // block_size):
+                offset = index * block_size
+                block_groups = tuple(
+                    replace(group, block_ids=group.block_ids[index : index + 1])
+                    for group in groups
+                )
+                hits.append(LoadChunkMeta(
+                    key, src + offset, dst + offset, block_size, block_groups,
+                    recompute_until=dst + offset + recompute,
+                ))
+
         fa_hits, mamba_hits = [], []
         # 相同 chunk hash 只检查一次，位置沿用索引中记录的最后一次出现。
         for key in dict.fromkeys(current.chunk_hash_ids):
@@ -1575,26 +1600,18 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             # Keep the same content offset on the target, which can be unaligned.
             dst = current.chunk_start_positions[key] + (src - source_origin)
             length = source_end - src
-            recompute = self.kvb_recompute_tokens
-            if length <= recompute:
+            if not length:
                 continue
             # K/V 加载范围和 GDN 跳过范围分别检查，缺失状态不能发布跳过。
             length, groups = verify_range(key, src, length, fa_groups)
-            if length <= recompute:
+            if not length:
                 continue
-            recompute_until = dst + recompute if recompute else 0
-            fa_hits.append(LoadChunkMeta(key, src, dst, length, groups, recompute_until=recompute_until))
+            append_hits(fa_hits, key, src, dst, length, groups)
             # GDN 只取 FA 成功范围内的完整源 blocks，目标位置可以带块内偏移。
-            first = src + recompute // self.block_size * self.block_size
-            last = src + length
-            # Mamba 缓存缺失只关闭 GDN 复用，已确认的 FA 命中仍保留。
-            mamba_length, groups = verify_range(key, first, last - first, state_groups)
+            # A missing GDN block leaves FA metadata available for step validation.
+            mamba_length, groups = verify_range(key, src, length, state_groups)
             if mamba_length:
-                # 用源范围的相对位移计算 GDN 目标起点，保持源目标内容对应。
-                mamba_hits.append(
-                    LoadChunkMeta(key, first, dst + first - src, mamba_length, groups,
-                                  recompute_until=recompute_until)
-                )
+                append_hits(mamba_hits, key, src, dst, mamba_length, groups)
         return fa_hits, mamba_hits
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
@@ -1898,17 +1915,19 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def _recompute_checkpoint_plan(self, request, start, end):
         cluster = getattr(request, "new_kv_cluster", None)
         recompute = self.kvb_recompute_tokens
-        if cluster is None or recompute % self.block_size == 0:
+        block_size = self.block_size
+        if cluster is None or not 0 < recompute < block_size:
             return {}
         if request.cache_write_limit is not None:
             end = min(end, request.cache_write_limit)
         info = cluster.kvcluster_info
+        # The first eligible block has its cut strictly after this step's start.
+        start_block = ((start - recompute) // block_size + 1) * block_size
         cuts = set()
         for key, origin in info.chunk_start_positions.items():
-            first, last = full_source_block_range(origin, info.chunk_lens[key], self.block_size)
-            cut = first + recompute
-            if start < cut <= end and cut < last:
-                cuts.add(cut)
+            first, last = full_source_block_range(origin, info.chunk_lens[key], block_size)
+            first_cut = max(first, start_block) + recompute
+            cuts.update(range(first_cut, min(last, end + 1), block_size))
         result = {}
         for cut in sorted(cuts):
             keys = []
@@ -2494,7 +2513,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         cut_slot = self._recompute_loads.get((request_id, chunk_index, group.group_id))
         offset = chunk.recompute_until - start
         effective_start = start
-        if cut_slot is not None and state.dtype == torch.float32 and 0 < offset < group.block_size:
+        if 0 < offset < group.block_size:
+            if cut_slot is None or state.dtype != torch.float32:
+                # Without the entry state, run this block and keep its fresh FA K/V.
+                return
             suffix_g = selected_g.reshape(-1, selected_g.shape[-1])[offset:]
             cut_state = self.kv_cache_layout_kvb.tensor_view(state)[cut_slot]
             log_decay = suffix_g.float().cumsum(dim=0)[group.block_size - offset - 1 :: group.block_size]
