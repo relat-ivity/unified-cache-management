@@ -9,10 +9,13 @@
 # Alternatively, you can still use kv_connector_extra_config in KVTransferConfig
 # for backward compatibility.
 
-# For UCMKvBridgeHybridConnector, recompute this many additional tokens from
-# the first reusable source block of each matched chunk. Set 0 to disable.
-# Missing GDN cut checkpoints fall back to the next source block boundary.
-kvb_recompute_tokens: 8
+# KVB Hybrid on a 1536-token physical page. Prefix and END still use physical
+# pages. Each 512-token source block recomputes 64 tokens and reuses up to 448.
+# A missing cut or endpoint recomputes just that logical block. To restore the
+# previous policy, set these to 1536 and 128. A zero head disables head recompute
+# and uses physical blocks.
+kvb_reuse_block_size: 512
+kvb_recompute_tokens: 64
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
