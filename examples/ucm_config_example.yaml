@@ -9,12 +9,13 @@
 # Alternatively, you can still use kv_connector_extra_config in KVTransferConfig
 # for backward compatibility.
 
-# KVB Hybrid on a 1536-token physical page. Prefix and END still use physical
-# pages. Each 512-token source block recomputes 64 tokens and reuses up to 448.
-# A missing cut or endpoint recomputes just that logical block. To restore the
-# previous policy, set these to 1536 and 128. A zero head disables head recompute
-# and uses physical blocks.
+# Keep the original 1536-token source page boundaries for KVB matching.
+# Recompute the first 64 tokens of each 512-token block inside those pages.
+# Set false to also reuse complete 512-token blocks in partial source pages.
+# Changing this option isolates mixed END snapshots across the two policies.
+kvb_reuse_full_pages_only: true
 kvb_reuse_block_size: 512
+# Set to 0 for the physical-page baseline without head recomputation.
 kvb_recompute_tokens: 64
 
 ucm_connectors:

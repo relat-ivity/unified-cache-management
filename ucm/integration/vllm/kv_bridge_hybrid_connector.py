@@ -1183,9 +1183,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_reuse_block_size = kvb_reuse_size(
             self.block_size, requested, self.kvb_recompute_tokens
         )
+        # Subdivide the old reuse window without turning its computed edges
+        # into new hits. The physical prefix and storage layouts never change.
+        full_pages = self.launch_config.get("kvb_reuse_full_pages_only", True)
+        if not isinstance(full_pages, bool):
+            raise ValueError("kvb_reuse_full_pages_only must be a boolean")
+        self.kvb_reuse_alignment = self.block_size if full_pages else self.kvb_reuse_block_size
         logger.info(
-            "KVB physical=%d reuse=%d recompute=%d",
+            "KVB physical=%d reuse=%d recompute=%d source_alignment=%d",
             self.block_size, self.kvb_reuse_block_size, self.kvb_recompute_tokens,
+            self.kvb_reuse_alignment,
         )
         self._rank0_checkpoint_hasher = (
             self.request_hasher
@@ -1238,6 +1245,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                       if self.kvb_recompute_tokens else ()),
                     *((KVB_LOGICAL_FORMAT, self.kvb_reuse_block_size)
                       if self.kvb_reuse_block_size != self.block_size else ()),
+                    # END snapshots can contain mixed states from earlier hits.
+                    *((b"full_source_pages", self.kvb_reuse_alignment)
+                      if self.kvb_reuse_alignment != self.kvb_reuse_block_size else ()),
                 )
             )
 
@@ -1405,9 +1415,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def _process_req(self, all_token_ids, group_block_ids, prefix_len, request_id=""):
         """从前缀命中终点扫描已结束 chunk，建索引并选最佳历史 cluster。"""
         info = KVClusterInfo()
-        logical = getattr(self, "kvb_reuse_block_size", self.block_size) < self.block_size
+        reuse_size = getattr(self, "kvb_reuse_block_size", self.block_size)
+        partial_pages = getattr(self, "kvb_reuse_alignment", reuse_size) < self.block_size
         complete, tail = divmod(len(all_token_ids), self.block_size)
-        if logical and tail >= self.kvb_reuse_block_size:
+        if partial_pages and tail >= reuse_size:
             # Extend the private index only. The HLA prefix hash chain stays unchanged.
             suffix = tuple(all_token_ids[complete * self.block_size :])
             info.tail_keys = tuple(
@@ -1445,8 +1456,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     group_block_ids[g.group_id][start // g.block_size]
                     for g in self.group_manager.groups_by_id
                 ]
-                if logical:
-                    last = (end + 1) // self.kvb_reuse_block_size * self.kvb_reuse_block_size
+                if partial_pages:
+                    last = (end + 1) // reuse_size * reuse_size
                     if last > start:
                         info.chunk_last_block_ids[key] = [
                             group_block_ids[g.group_id][(last - 1) // g.block_size]
@@ -1551,6 +1562,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def get_hit_meta(self, request, new_cluster, best_cluster):
         """检查历史缓存，分别返回 FA 和 GDN 的请求级复用范围。"""
         block_size = getattr(self, "kvb_reuse_block_size", self.block_size)
+        alignment = getattr(self, "kvb_reuse_alignment", block_size)
         logical = block_size < self.block_size
         recompute = self.kvb_recompute_tokens
         if recompute >= block_size:
@@ -1591,7 +1603,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 count = (offset + length + bs - 1) // bs
                 # Only the final physical page can extend beyond the matched
                 # text. Its key cannot be reconstructed from the target suffix.
-                if logical and len(hashes) < skip + count:
+                if alignment < self.block_size and len(hashes) < skip + count:
                     hashes.append(old.chunk_last_block_ids[key][group.group_id])
                 # ids 是覆盖源 token 范围的存储 hashes，不是物理 block IDs。
                 ids = hashes[skip : skip + count]
@@ -1666,11 +1678,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 continue
             source_origin = old.chunk_start_positions[key]
             src, source_end = full_source_block_range(
-                source_origin, min(current.chunk_lens[key], old.chunk_lens[key]), block_size,
+                source_origin, min(current.chunk_lens[key], old.chunk_lens[key]), alignment,
             )
             # Keep the same content offset on the target, which can be unaligned.
             dst = current.chunk_start_positions[key] + (src - source_origin)
             length = source_end - src
+            if alignment > block_size and length:
+                # The old GDN plan never jumped over the page containing
+                # the logits token. Keep that page computed before splitting.
+                prompt_length = getattr(request, "num_prompt_tokens", len(request.all_token_ids))
+                if dst + length >= prompt_length:
+                    length = max(0, (prompt_length - 1 - dst) // alignment * alignment)
             if not length:
                 continue
             # K/V 加载范围和 GDN 跳过范围分别检查，缺失状态不能发布跳过。
@@ -2014,10 +2032,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if request.cache_write_limit is not None:
             end = min(end, request.cache_write_limit)
         info = cluster.kvcluster_info
+        alignment = getattr(self, "kvb_reuse_alignment", block_size)
         # Plan cuts and endpoints independently: a step can end between them.
         points = set()
         for key, origin in info.chunk_start_positions.items():
-            first, last = full_source_block_range(origin, info.chunk_lens[key], block_size)
+            first, last = full_source_block_range(origin, info.chunk_lens[key], alignment)
             for base in range(max(first, start // block_size * block_size), min(last, end), block_size):
                 if start < base + recompute <= end:
                     points.add(base + recompute)
