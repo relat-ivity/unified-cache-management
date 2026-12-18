@@ -17,6 +17,10 @@ kvb_reuse_full_pages_only: true
 kvb_reuse_block_size: 512
 # Set to 0 for the physical-page baseline without head recomputation.
 kvb_recompute_tokens: 64
+# GDN reuse only. Store g + log1p(-sigmoid_gate / key_head_dim) in the
+# existing FP32 sidecar. Set false for the original alpha-only baseline.
+# GDN pages and END snapshots are isolated between modes. FA keys stay shared.
+kvb_beta_correction: true
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"

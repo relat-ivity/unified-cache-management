@@ -59,6 +59,7 @@ logger = init_logger(__name__)
 MIN_CHUNK_LEN = 512
 MAX_CLUSTER_NUM = 100000
 KVB_CACHE_FORMAT = b"UCM_KVB_ALL_V091_FP32_CHECKPOINTS"
+KVB_BETA_CACHE_FORMAT = b"UCM_KVB_ALL_V091_FP32_BETA_LOG_DECAY_V1"
 END_PREFIX_FORMAT = b"UCM_KVB_END_PREFIX_V1"
 END_PREFIX_COMMIT = struct.Struct(f"!{len(END_PREFIX_FORMAT)}sQ16s")
 END_PREFIX_LOAD_ADMISSION = 1
@@ -1011,7 +1012,9 @@ class KVBHybridGroupManager:
                 )
 
             block_size = block_size_from_kv_cache_spec(spec)
-            seed = request_hasher((KVB_CACHE_FORMAT, base_seed, group_id))
+            # The group seed also namespaces derived endpoints and cut keys.
+            cache_format = connector.kvb_state_format if is_mamba_all else KVB_CACHE_FORMAT
+            seed = request_hasher((cache_format, base_seed, group_id))
             info = KVBHybridGroupInfo(
                 group_id=group_id,
                 block_size=block_size,
@@ -1160,11 +1163,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if role == KVConnectorRole.SCHEDULER:
             # HLA's scheduler constructor uses an align-mode group manager.
             UCMDirectConnector.__init__(self, vllm_config, role, kv_cache_config)
+        else:
+            super().__init__(vllm_config, role, kv_cache_config)
+        self.kvb_beta_correction = self.launch_config.get("kvb_beta_correction", True)
+        if not isinstance(self.kvb_beta_correction, bool):
+            raise ValueError("kvb_beta_correction must be a boolean")
+        self.kvb_state_format = KVB_BETA_CACHE_FORMAT if self.kvb_beta_correction else KVB_CACHE_FORMAT
+        if role == KVConnectorRole.SCHEDULER:
             self.group_manager = KVBHybridGroupManager(kv_cache_config, self)
             self.block_size = self.group_manager.lcm_block_size
             self.hash_block_size = self.block_size
         else:
-            super().__init__(vllm_config, role, kv_cache_config)
             self.block_size = block_size_from_kv_cache_spec(
                 kv_cache_config.kv_cache_groups[0].kv_cache_spec
             )
@@ -1190,9 +1199,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             raise ValueError("kvb_reuse_full_pages_only must be a boolean")
         self.kvb_reuse_alignment = self.block_size if full_pages else self.kvb_reuse_block_size
         logger.info(
-            "KVB physical=%d reuse=%d recompute=%d source_alignment=%d",
+            "KVB physical=%d reuse=%d recompute=%d source_alignment=%d beta_correction=%s",
             self.block_size, self.kvb_reuse_block_size, self.kvb_recompute_tokens,
-            self.kvb_reuse_alignment,
+            self.kvb_reuse_alignment, self.kvb_beta_correction,
         )
         self._rank0_checkpoint_hasher = (
             self.request_hasher
@@ -1229,7 +1238,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             self._end_prefix_namespace = self.request_hasher(
                 (
                     END_PREFIX_FORMAT,
-                    KVB_CACHE_FORMAT,
+                    self.kvb_state_format,
                     model.model,
                     model.revision,
                     self.hf_text_config.to_dict(),
@@ -1260,6 +1269,15 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """注册正常缓存，并建立 chunk 临时布局和 FP32 RoPE 修正缓存。"""
+        if self.kvb_beta_correction and self.chunk_end_token_ids and current_platform.device_type == "npu":
+            # An old Ascend worker would silently write raw g under corrected keys.
+            from vllm_ascend.ops import gdn
+
+            if not hasattr(gdn, "kvb_sidecar_log_decay"):
+                raise RuntimeError(
+                    "kvb_beta_correction requires the updated vllm-ascend GDN writer. "
+                    "Update vllm-ascend or set kvb_beta_correction: false."
+                )
         # Normalize only connector-owned views; the Attention backend keeps
         # its original kernel-block views of the same storage.
         normalized = dict(kv_caches)
@@ -2396,6 +2414,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._kvb_fa_context = forward_context
         if forward_context is not None:
             forward_context.kvb_fa_reuse = {}
+            forward_context.kvb_beta_correction = self.kvb_beta_correction
         self._kvb_restored_cross_step_states = {}
         for request_id in getattr(metadata, "preempted_req_ids", ()):
             self.kvb_cross_step_states.pop(request_id, None)
@@ -2634,9 +2653,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 }
 
     def _denoise_mamba_chunk(self, name, job):
-        """去除历史入口贡献并重定本段入口，保留 conv、原始 g 和源状态。"""
+        """去除历史入口贡献并重定本段入口，保留 conv、缓存的对数衰减和源状态。"""
         request_id, chunk_index, request, chunk, group, ids = job
-        # writer 依次注册 conv、recurrent state、原始 g，视图偏移和步长沿用注册布局。
+        # 第三个分量在写入时已按策略处理。复用和跨步续接不能重复修正。
         conv, state, g = get_mamba_state_views(
             self.kv_caches[name], group.block_size, self._kv_cache_config.num_blocks
         )
@@ -2657,7 +2676,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     or first or last != 1 or preceding or len(ids) != 1):
                 raise ValueError("Invalid logical GDN page range")
             g_view = g_view[:, group.source_offset : group.source_offset + size]
-        # 排除前置 checkpoint，并截出当前输出段的原始 g。
+        # 排除前置 checkpoint，并截出当前输出段的逐 token 对数衰减。
         selected_g = g_view[preceding + first : preceding + last]
         source_states = state_view[preceding + first : preceding + last]
         if selected_g.shape[0] != last - first or source_states.shape[0] != last - first:
