@@ -21,6 +21,12 @@ kvb_recompute_tokens: 64
 # existing FP32 sidecar. Set false for the original alpha-only baseline.
 # GDN pages and END snapshots are isolated between modes. FA keys stay shared.
 kvb_beta_correction: true
+# Qwen3.5 on Ascend. Zero keeps the head-only path. With a positive target,
+# the first four layers run densely, then FA shrinks the eligible fraction
+# from target + 0.10 (capped at 1) to target within each END / prefill step.
+# Requires beta correction, recomputation heads and a matching Ascend worker.
+# Warm the source chunks again to populate the additional GDN history pages.
+kvb_selective_recompute_ratio: 0.15
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"

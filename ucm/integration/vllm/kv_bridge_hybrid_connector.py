@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 from vllm.forward_context import ForwardContext
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -67,11 +68,32 @@ END_PREFIX_LOAD_ADMISSION = 1
 KVB_RECOMPUTE_CHECKPOINT = b"UCM_KVB_RECOMPUTE_CHECKPOINT_V2"
 KVB_RECOMPUTE_POLICY = b"UCM_KVB_RECOMPUTE_PER_SOURCE_BLOCK_V4"
 DEFAULT_KVB_RECOMPUTE_TOKENS = 64
+DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO = 0.15
+KVB_SELECTIVE_INITIAL_EXTRA_RATIO = 0.10
+KVB_SELECTIVE_DENSE_LAYERS = 4
+KVB_SELECTIVE_POLICY = b"KVB_END_STEP_DUAL_GDN_V1"
 KVB_GDN_TILE_SIZE = 64
 DEFAULT_KVB_REUSE_BLOCK_SIZE = 512
 KVB_PHYSICAL_BLOCK_SIZE = 1536
 LEGACY_KVB_RECOMPUTE_TOKENS = 128
 KVB_LOGICAL_FORMAT = b"UCM_KVB_LOGICAL_V1"
+
+
+def validate_kvb_selective_recompute_ratio(value):
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError("kvb_selective_recompute_ratio must be a number in [0, 1]")
+    return float(value)
+
+
+def kvb_selective_fa_ratios(fa_layers, layer_count, target):
+    """Schedule each FA's keep budget as a fraction of the initial candidates."""
+    ordered = sorted(fa_layers, key=fa_layers.__getitem__)
+    rounds = sum(fa_layers[name] < layer_count - 1 for name in ordered)
+    extra = min(KVB_SELECTIVE_INITIAL_EXTRA_RATIO, 1 - target)
+    return {
+        name: target + extra * max(rounds - 1 - i, 0) / max(rounds - 1, 1)
+        for i, name in enumerate(ordered)
+    }
 
 
 def validate_kvb_recompute_tokens(value):
@@ -581,6 +603,166 @@ class KVCacheLayoutKVB:
         )
 
 
+class GDNHistory:
+    """Use spare registered staging slots. No change to the live vLLM page ABI."""
+
+    def __init__(self, owner, staging):
+        self.staging = staging
+        self.length = owner.kvb_reuse_block_size
+        self.names = tuple(
+            sorted(
+                name
+                for name, index in owner.kvb_selective_layers.items()
+                if index >= 4 and name not in owner.kvb_selective_ratios
+            )
+        )
+        conv, state, g = owner.kv_caches[self.names[0]]
+        heads = g.shape[-1]
+        self.width = conv.shape[-1] + heads + heads * state.shape[-1]
+        self.page_bytes = sum(int(b.size(1)) for b in staging.buffers)
+        self.elements = self.length * self.width * len(self.names)
+        self.pages = (self.elements * 2 + self.page_bytes - 1) // self.page_bytes
+        self.layout = (
+            b"KVB_GDN_BF16_HISTORY_V1",
+            self.names,
+            self.length,
+            self.width,
+            owner.kvb_state_format,
+            self.page_bytes,
+            owner.tp_size,
+        )
+        self.partial = {}
+        self.loaded = {}
+        self.pending = []
+        logger.info("KVB selective history bytes/block/rank=%d pages=%d", self.elements * 2, self.pages)
+
+    def keys(self, owner, cut_key):
+        return [owner.request_hasher((self.layout, cut_key, i)) for i in range(self.pages)]
+
+    def start(self, context, metadata):
+        self.loaded.clear()
+        self.pending.clear()
+        if context is None or getattr(context, "kvb_gdn_inputs", None) is None:
+            return
+        targets = {
+            rid: req.history_targets
+            for rid, req in metadata.request_meta.items()
+            if getattr(req, "history_targets", None)
+        }
+        context.kvb_history = {"targets": targets, "layers": self.names, "rows": {}} if targets else None
+
+    def submit(self, owner, cuts, offset):
+        # The same cut key identifies the source on both the write and read paths.
+        groups = defaultdict(list)
+        for rid, job, gid, key in cuts:
+            groups[rid, job].append((gid, key))
+        slots = {}
+        for keys in groups.values():
+            key = min(keys)[1]
+            if key not in slots:
+                if offset + self.pages > self.staging.load_num_blocks:
+                    continue
+                ptrs = self.staging.extract_block_addrs(range(offset, offset + self.pages))
+                task = owner._submit_optional_recompute_load(self.keys(owner, key), ptrs)
+                slots[key] = (task, offset, [])
+                offset += self.pages
+        for pair, keys in groups.items():
+            entry = slots.get(min(keys)[1])
+            if entry:
+                entry[2].append(pair)
+        self.pending = list(slots.values())
+        missing = len(groups) - sum(len(pairs) for _, _, pairs in self.pending)
+        if missing:
+            logger.warning("KVB selective history staging full, falling back on %d source blocks", missing)
+
+    def finish(self, owner):
+        loaded_pages = 0
+        for task, start, pairs in self.pending:
+            if not owner._wait_optional_recompute_load(task):
+                continue
+            loaded_pages += self.pages
+            data = torch.cat([b[start : start + self.pages] for b in self.staging.buffers], dim=1)
+            rows = data.flatten().view(torch.bfloat16)[: self.elements].view(len(self.names), self.length, self.width)
+            layers = dict(zip(self.names, rows.unbind(0)))
+            for pair in pairs:
+                self.loaded[pair] = layers
+        if self.pending:
+            logger.debug("KVB selective history read bytes=%d", loaded_pages * self.page_bytes)
+            logger.debug(
+                "KVB GDN history requested=%d hits=%d page_bytes=%d pages_per_block=%d",
+                len(self.pending),
+                len(self.loaded),
+                self.page_bytes,
+                self.pages,
+            )
+        self.pending.clear()
+
+    def _complete_blocks(self, owner, context):
+        capture = getattr(context, "kvb_history", None)
+        if not capture:
+            return
+        failed = owner._connector_worker_meta.load_failed_reqs
+        for rid, targets in capture["targets"].items():
+            for base, key in sorted(targets.items()):
+                parts = self.partial.pop((rid, base), {})
+                if rid in failed:
+                    continue
+                for name, pieces in capture["rows"].get((rid, base), {}).items():
+                    parts.setdefault(name, []).extend(pieces)
+                if set(parts) != set(self.names):
+                    continue
+                lengths = {sum(piece.size(0) for _, piece in rows) for rows in parts.values()}
+                if len(lengths) != 1:
+                    continue
+                length = lengths.pop()
+                if any(not self._contiguous(rows, base, self.width) for rows in parts.values()):
+                    continue
+                if length == self.length:
+                    yield key, [piece for name in self.names for _, piece in parts[name]]
+                elif length < self.length:
+                    self.partial[rid, base] = parts
+
+    def save(self, owner, context):
+        # Complete the ordinary checkpoint transfers before reusing these slots.
+        blocks = list(self._complete_blocks(owner, context))
+        capacity = self.staging.load_num_blocks // self.pages
+        if not blocks or not capacity:
+            return
+        for first in range(0, len(blocks), capacity):
+            batch = blocks[first : first + capacity]
+            keys = [key for cut, _ in batch for key in self.keys(owner, cut)]
+            n = len(keys)
+            buf = self.staging.buffers[0].new_zeros((len(batch), self.pages * self.page_bytes))
+            for i, (_, pieces) in enumerate(batch):
+                torch.cat(pieces, out=buf[i, : self.elements * 2].view(torch.bfloat16).view(-1, self.width))
+            packed = buf.view(n, self.page_bytes)
+            for b, part in zip(self.staging.buffers, packed.split([b.size(1) for b in self.staging.buffers], dim=1)):
+                b[:n].copy_(part)
+            event = owner._get_dump_event_handle()
+            try:
+                ptrs = self.staging.extract_block_addrs(range(n))
+                owner.store.wait(owner.store.dump_data(keys, [0] * n, ptrs, event))
+                logger.debug("KVB GDN history written bytes=%d", n * self.page_bytes)
+            except Exception as exc:  # noqa: BLE001 - optional UCM backends signal failures differently
+                logger.warning("KVB optional GDN history dump failed: %s", exc)
+            finally:
+                if event:
+                    owner.device.destroy_event_handle(event)
+
+    def discard(self, rid):
+        for pair in list(self.partial):
+            if pair[0] == rid:
+                del self.partial[pair]
+
+    @staticmethod
+    def _contiguous(pieces, base, width):
+        for start, rows in pieces:
+            if start != base or rows.shape[1] != width or rows.dtype != torch.bfloat16:
+                return False
+            base += rows.shape[0]
+        return True
+
+
 class KVCluster:
     """记录一个请求的 chunk 索引及其有序内容标识。"""
 
@@ -700,6 +882,7 @@ class KVBRequestMeta(HLARequestMeta):
     cache_write_limit: int | None = None
     end_prefix_save: EndPrefix | None = None
     end_prefix_load: EndPrefix | None = None
+    selective_ends: tuple[int, ...] = ()
     end_prefix_resumed: bool = False
     end_prefix_hbm_tokens: int = 0
 
@@ -718,9 +901,11 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
     private_prefill: bool = False
     end_prefix_save: EndPrefix | None = None
     end_prefix_load: EndPrefix | None = None
+    selective_ends: tuple[int, ...] = ()
     end_prefix_resumed: bool = False
     end_prefix_attempt: bytes = b""
     recompute_checkpoints: dict[int, tuple[tuple[int, bytes], ...]] = field(default_factory=dict)
+    history_targets: dict[int, bytes] = field(default_factory=dict)
     # KVB-only FA tail. Never register a partial physical page as a prefix.
     tail_pages: tuple[tuple[int, bytes, int], ...] = ()
 
@@ -1215,6 +1400,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.chunk_end_token_ids.discard(None)
         self.chunk_end_token_ids.discard(-1)
         self.chunk_pad_token_id = padding.get("chunk_pad_token_id")
+        self.kvb_selective_recompute_ratio = validate_kvb_selective_recompute_ratio(
+            self.launch_config.get("kvb_selective_recompute_ratio", DEFAULT_KVB_SELECTIVE_RECOMPUTE_RATIO)
+        )
+        self.kvb_selective_layers, self.kvb_selective_ratios = self._get_selective_layer_plan()
+        self._selective_carry = {}
+        self._history = None
+        logger.info("KVB selective target=%g layers=%d", self.kvb_selective_recompute_ratio,
+                    len(self.kvb_selective_layers))
         self._end_prefix_dispatch = {}
         self._end_prefix_waiting = {}
         self._end_prefix_results = {}
@@ -1250,6 +1443,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         tuple(tensor.shared_by)
                         for tensor in kv_cache_config.kv_cache_tensors
                     ),
+                    *((KVB_SELECTIVE_POLICY, self.kvb_selective_recompute_ratio)
+                      if self.kvb_selective_layers else ()),
                     *((KVB_RECOMPUTE_POLICY, self.kvb_recompute_tokens)
                       if self.kvb_recompute_tokens else ()),
                     *((KVB_LOGICAL_FORMAT, self.kvb_reuse_block_size)
@@ -1266,6 +1461,47 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             "ready" if self.chunk_end_token_ids else "no_end_token_ids",
             sorted(self.chunk_end_token_ids),
         )
+
+    def _get_selective_layer_plan(self):
+        """Select the hybrid layout whose decoder supports compact token execution."""
+        ratio = self.kvb_selective_recompute_ratio
+        model_type = getattr(self.hf_text_config, "model_type", "")
+        parallel = self.vllm_config.parallel_config
+        passes = getattr(self.vllm_config.compilation_config, "pass_config", None)
+        if (
+            not ratio or current_platform.device_type != "npu" or not model_type.startswith("qwen3_5")
+            or not self.kvb_beta_correction or not 0 < self.kvb_recompute_tokens < self.kvb_reuse_block_size
+            or not self.chunk_end_token_ids
+            or self.vllm_config.speculative_config is not None
+            or getattr(parallel, "enable_expert_parallel", False)
+            or getattr(parallel, "enable_dbo", False)
+            or getattr(passes, "enable_sp", False)
+            or any(getattr(parallel, field, 1) != 1 for field in (
+                "pipeline_parallel_size", "data_parallel_size",
+                "prefill_context_parallel_size", "decode_context_parallel_size",
+            ))
+        ):
+            return {}, {}
+        specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        layers = {name: extract_layer_index(name) for name in specs}
+        fa_layers = {
+            name: index for name, index in layers.items()
+            if isinstance(specs[name][0], FullAttentionSpec)
+        }
+        layer_count = self.hf_text_config.num_hidden_layers
+        if (
+            sorted(layers.values()) != list(range(layer_count))
+            or not fa_layers or min(fa_layers.values()) != KVB_SELECTIVE_DENSE_LAYERS - 1
+            or layer_count <= KVB_SELECTIVE_DENSE_LAYERS
+            or not any(index >= KVB_SELECTIVE_DENSE_LAYERS and name not in fa_layers
+                       for name, index in layers.items())
+            or any(
+                not isinstance(specs[name][0], MambaSpec)
+                for name, index in layers.items() if index < KVB_SELECTIVE_DENSE_LAYERS - 1
+            )
+        ):
+            return {}, {}
+        return layers, kvb_selective_fa_ratios(fa_layers, layer_count, ratio)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """注册正常缓存，并建立 chunk 临时布局和 FP32 RoPE 修正缓存。"""
@@ -1314,6 +1550,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             raise ValueError(
                 "KVB END commit record does not fit the registered store page"
             )
+        if self.kvb_selective_layers:
+            if not hasattr(gdn, "run_selective_gdn"):
+                raise RuntimeError("KVB selective recompute requires the matching Ascend GDN worker")
+            self._history = GDNHistory(self, staging)
         tensor_sizes, shard_size, block_size = layout.direct_store_config()
         self.block_data_size = shard_size
         # Only store registration sees the additional staging buffers.
@@ -1499,8 +1739,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """构建当前 cluster，并与最佳历史 cluster 检查 FA、Mamba 命中。"""
         if _request_has_extra_hash_semantics(request):
             return None, [], []
+        tokens = request.all_token_ids
+        if getattr(self, "kvb_selective_layers", None):
+            tokens = tokens[:request.num_prompt_tokens]
         info, best_id = self._process_req(
-            request.all_token_ids, group_block_ids, prefix_hit_len, request.request_id
+            tokens, group_block_ids, prefix_hit_len, request.request_id
         )
         if info is None:
             return None, [], []
@@ -1533,6 +1776,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # 用扩展对象替换 HLA metadata，保留前缀命中和各组 block 信息。
         self.requests_meta[request.request_id] = meta
         meta.cache_write_limit = getattr(request, "_ucm_kvb_cache_write_limit", None)
+        if getattr(self, "kvb_selective_layers", None):
+            meta.selective_ends = tuple(
+                i for i, token in enumerate(request.all_token_ids[:request.num_prompt_tokens], 1)
+                if token in self.chunk_end_token_ids
+            )
         if not async_load:
             point = self._match_end_prefix(request, meta, num_computed_tokens + matched)
             if point is not None:
@@ -1959,14 +2207,28 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             getattr(req_meta, "load_chunk_meta", []), step_start, min(step_end, logits_limit), 1,
             honor_recompute=True,
         )
-        mamba_chunks = build_step_mamba_chunk_metadata(
-            getattr(req_meta, "mamba_load_chunk_meta", []),
-            step_start,
-            step_end,
-            self.kvb_reuse_block_size,
-            logits_limit,
-            allow_unaligned_step=allow_unaligned_step,
-        )
+        selective = bool(getattr(self, "kvb_selective_layers", None))
+        if selective:
+            # An admitted continuation already owns the remaining FA slice.
+            # A rejected partial block must stay dense through its endpoint.
+            chunks = [chunk for chunk in chunks if chunk.recompute_until >= step_start]
+            # Close each step at its actual last token. Read the complete
+            # source checkpoint even for a partial target.
+            mamba_chunks = [
+                replace(chunk, output_offset=0, output_length=chunk.length)
+                for chunk in getattr(req_meta, "mamba_load_chunk_meta", ())
+                if step_start <= chunk.recompute_until < step_end
+                and chunk.destination_start + chunk.length <= logits_limit
+            ]
+        else:
+            mamba_chunks = build_step_mamba_chunk_metadata(
+                getattr(req_meta, "mamba_load_chunk_meta", []),
+                step_start,
+                step_end,
+                self.kvb_reuse_block_size,
+                logits_limit,
+                allow_unaligned_step=allow_unaligned_step,
+            )
         # GDN 提前组合时只预留超出本步的 K/V，不要求下一整个目标块。
         future_fa = []
         for chunk in mamba_chunks:
@@ -1990,6 +2252,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         save_point = req_meta.end_prefix_save
         if save_point is not None and not step_start < save_point.tokens <= step_end:
             save_point = None
+        history_targets = {}
+        if selective:
+            size = self.kvb_reuse_block_size
+            cuts = self._recompute_checkpoint_plan(req_meta, step_start // size * size, step_end + size)
+            history_targets = {
+                cut - self.kvb_recompute_tokens: min(keys)[1] for cut, keys in cuts.items()
+                if cut % size and cut - self.kvb_recompute_tokens < step_end
+                and cut - self.kvb_recompute_tokens + size > step_start
+                and (req_meta.cache_write_limit is None or cut - self.kvb_recompute_tokens + size <= req_meta.cache_write_limit)
+            }
         tail_pages = ()
         cluster = req_meta.new_kv_cluster
         if cluster and cluster.kvcluster_info.tail_keys and req_meta.cache_write_limit is None:
@@ -2018,6 +2290,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             end_prefix_save=save_point,
             end_prefix_resumed=end_prefix_resumed,
             end_prefix_attempt=uuid4().bytes if save_point is not None else b"",
+            selective_ends=getattr(req_meta, "selective_ends", ()),
+            history_targets=history_targets,
             recompute_checkpoints=self._recompute_checkpoint_plan(req_meta, step_start, step_end),
             tail_pages=tail_pages,
         )
@@ -2347,6 +2621,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         metadata = self._get_connector_metadata()
         self._save_prefix(metadata)
         context = self._kvb_fa_context
+        if getattr(self, "_history", None) is not None:
+            self._history.save(self, context)
         self._save_recompute_checkpoints(metadata, context)
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
@@ -2418,9 +2694,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._kvb_restored_cross_step_states = {}
         for request_id in getattr(metadata, "preempted_req_ids", ()):
             self.kvb_cross_step_states.pop(request_id, None)
+            self._discard_selective(request_id)
         for request_id, request in metadata.request_meta.items():
             if getattr(request, "reset_kvb_state", False):
                 self.kvb_cross_step_states.pop(request_id, None)
+                self._discard_selective(request_id)
         jobs = []
         cut_jobs = []
         self._recompute_loads = {}
@@ -2465,6 +2743,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         block_key = group.block_ids[int(group.has_previous_state) + chunk.output_offset // group.block_size]
                         key = self._recompute_checkpoint_key(block_key, offset)
                         cut_jobs.append((request_id, chunk_index, group.group_id, key))
+        history = getattr(self, "_history", None)
+        if history is not None:
+            history.start(forward_context, metadata)
         if not jobs:
             self._prepare_reuse_masks_and_metadata(forward_context, metadata, set())
             return
@@ -2516,6 +2797,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if cut_pending:
             cut_ptrs = np.asarray(cut_ptrs)
             cut_task = self._submit_optional_recompute_load(cut_keys, cut_ptrs)
+        if history is not None:
+            history.submit(self, cut_jobs, count + len(cut_pending))
         completed = []
         # 即使其他组失败，也必须等待每个已提交任务结束。
         for job, task in pending:
@@ -2529,6 +2812,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 )
         if cut_pending:
             self._recompute_loads = self._finish_recompute_loads(cut_task, cut_pending, cut_keys, cut_ptrs)
+        if history is not None:
+            history.finish(self)
         if cut_started is not None:
             logger.debug(
                 "KVB RECOMPUTE checkpoint load requested_pages=%d loaded_pages=%d elapsed_ms=%.2f",
@@ -2698,6 +2983,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         effective_start = start
         if size != group.block_size and offset != self.kvb_recompute_tokens:
             return
+        cut_state = None
         if 0 < offset < size:
             if cut_slot is None or state.dtype != torch.float32:
                 # Without the entry state, run this block and keep its fresh FA K/V.
@@ -2722,6 +3008,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_denoised_states[(request_id, chunk_index, name)] = {
             "chunk_hash": chunk.chunk_hash,
             "states": selected_clean,
+            "cut_state": cut_state,
             "source_states": source_states,
             "log_decay": log_decay,
             "conv": conv_view[preceding + first : preceding + last],
@@ -2896,6 +3183,161 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             for name in names:
                 context.kvb_gdn_cross_step_inputs.setdefault(name, {})[rid] = cross_step_state
 
+    def _prepare_selective_blocks(self, context, metadata, admitted_fa, failed, state_ids):
+        """Admit source blocks once for all layers and all TP ranks."""
+        inputs = context.kvb_gdn_inputs
+        names = self._history.names
+        starts = inputs["query_start_loc"]
+        positions = inputs["positions"]
+        fa = {(rid, first, last): spans for rid, _, first, last, spans, _ in admitted_fa}
+        proposals, ready = [], []
+        carried = {}
+        carry_flags = []
+        for index, rid in enumerate(inputs["request_ids"]):
+            req = metadata.request_meta.get(rid)
+            start = positions[index]
+            stop = start + starts[index + 1] - starts[index]
+            previous = self._selective_carry.pop(rid, None) if start < stop else None
+            # Both flags are reduced with MIN alongside admission. If neither
+            # survives, at least one rank lost the continuation or diverged.
+            carry_flags.extend(
+                (
+                    previous is None,
+                    previous is not None
+                    and previous["position"] == start
+                    and req is not None
+                    and set(previous["layers"]) == set(names)
+                    and all("old_initial" in h for h in previous["layers"].values()),
+                )
+            )
+            if previous is not None:
+                carried[rid] = previous
+            if req is None or start == stop:
+                continue
+            for job, chunk in enumerate(
+                getattr(req, "mamba_load_chunk_meta", ()), len(getattr(req, "load_chunk_meta", ()))
+            ):
+                cut = chunk.recompute_until
+                end = chunk.destination_start + chunk.length
+                if cut < start or end <= start or cut >= stop:
+                    continue
+                last = min(stop, end)
+                spans = fa.get((rid, cut, last))
+                layers = {name: self.kvb_denoised_states.get((rid, job, name)) for name in names}
+                point = getattr(req, "end_prefix_save", None)
+                point = point.tokens if point is not None else None
+                history = self._history.loaded.get((rid, job))
+                if history is not None and any(
+                    h is not None and cut - h["checkpoint_start"] < h["conv"].shape[-2] for h in layers.values()
+                ):
+                    history = None
+                future = self.kvb_next_step_fa_cache.get((rid, chunk.chunk_hash, stop))
+                valid = (
+                    spans is not None
+                    and (rid, job) not in failed
+                    and rid in context.kvb_gdn_cache_write_limits
+                    and {group.group_id for group in chunk.groups} == state_ids
+                    and not (point is not None and cut < point < end)
+                    and (
+                        end <= stop
+                        or (
+                            future is not None
+                            and set(future) == set(spans)
+                            and all(k.size(0) >= end - stop and k.shape == v.shape for k, v in future.values())
+                        )
+                    )
+                    and all(
+                        h is not None
+                        and h["destination_start"] == cut
+                        and h["length"] == end - cut
+                        and h["cut_state"] is not None
+                        and getattr(context.attn_metadata.get(name), "is_all_mode", False)
+                        and getattr(context.attn_metadata[name], "spec_state_indices_tensor", None) is None
+                        for name, h in layers.items()
+                    )
+                )
+                proposals.append((index, rid, cut, end, spans, layers, history, future))
+                ready.extend((valid, valid and history is not None))
+        flags = self._get_tp_agreed_reuse_flags(ready + carry_flags)
+        for i in range(len(ready), len(flags), 2):
+            if not any(flags[i : i + 2]):
+                raise RuntimeError("KVB selective continuation missing or inconsistent across TP ranks")
+        candidates, masks, ends, payload = {}, {}, {}, {}
+        fallback = defaultdict(int)
+        context.kvb_selective_fallback = fallback
+
+        def add(index, rid, first, end, spans, layers, future, fixed=False):
+            start = positions[index]
+            size = starts[index + 1] - starts[index]
+            last = min(start + size, end)
+            left, right = first - start, last - start
+            eligible = candidates.setdefault(index, [False] * size)
+            if not 0 <= left < right <= size or any(eligible[left:right]) or any(masks.get(index, ())[left:right]):
+                raise ValueError("Overlapping or invalid KVB selective spans")
+            if fixed:
+                masks.setdefault(index, [False] * size)[left:right] = [True] * (right - left)
+                fallback[rid] += right - left
+            else:
+                eligible[left:right] = [True] * (right - left)
+            ends[index] = tuple(
+                pos - start for pos in metadata.request_meta[rid].selective_ends if start < pos < start + size
+            )
+            for name, span in spans.items():
+                payload.setdefault(name, {}).setdefault(rid, []).append(span)
+            next_layers = {}
+            for name, source in layers.items():
+                hit = dict(source, destination_start=first, length=last - first, partial=last < end)
+                if last < end:
+                    # Preserve owned data only. Staging slots are overwritten on the next dispatch.
+                    continuation = {
+                        k: source[k]
+                        for k in (
+                            "history",
+                            "checkpoint_start",
+                            "recompute_until",
+                            "block_size",
+                            "reuse_block_size",
+                        )
+                    }
+                    continuation["g"] = source["g"].clone()
+                    continuation["source_states"] = source["source_states"].clone()
+                    next_layers[name] = continuation
+                    hit["continuation"] = continuation
+                context.kvb_gdn_meta.setdefault(name, {}).setdefault(rid, []).append(hit)
+            if next_layers:
+                self._selective_carry[rid] = {"position": last, "end": end, "layers": next_layers, "fa": future}
+            context.kvb_reuse_request_ids.add(rid)
+
+        for index, rid in enumerate(inputs["request_ids"]):
+            if rid in carried:
+                item = carried[rid]
+                first = item["position"]
+                count = starts[index + 1] - starts[index]
+                spans = {
+                    name: {"start": first, "key": k[:count], "value": v[:count]} for name, (k, v) in item["fa"].items()
+                }
+                rest = {name: (k[count:], v[count:]) for name, (k, v) in item["fa"].items()}
+                add(index, rid, first, item["end"], spans, item["layers"], rest)
+        for j, (index, rid, first, end, spans, layers, history, future) in enumerate(proposals):
+            valid, complete = flags[2 * j : 2 * j + 2]
+            if not valid or (not complete and end > positions[index] + starts[index + 1] - starts[index]):
+                continue  # no reliable endpoint: keep this block dense
+            if complete:
+                for name, hit in layers.items():
+                    hit["history"] = history[name]
+                    hit["old_initial"] = hit["cut_state"]
+            add(index, rid, first, end, spans, layers, future, fixed=not complete)
+        if candidates:
+            context.kvb_selective = {
+                "layers": self.kvb_selective_layers,
+                "ratios": self.kvb_selective_ratios,
+                "candidates": candidates,
+                "payload": payload,
+                "masks": None,
+                "ends": ends,
+                "fixed": masks,
+            }
+
     def _prepare_reuse_masks_and_metadata(self, context, metadata, failed):
         """分别校验 FA 和 GDN 候选，发布复用 mask、分段数据及跨步记录。"""
         if context is None:
@@ -3024,6 +3466,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     offset = first - inputs["positions"][index]
                     context.compute_masks[index][offset : offset + last - first] = 1
                     admitted_fa.append(candidate)
+
+        if getattr(self, "_history", None) is not None:
+            context.kvb_selective_target_ratio = self.kvb_selective_recompute_ratio
+            context.kvb_reuse_request_ids.update(context.kvb_end_prefix_resumed)
+            context.kvb_reuse_request_ids.update(context.kvb_end_prefix_targets)
+            if context.kvb_reuse_request_ids or context.kvb_gdn_cache_write_limits:
+                self._prepare_selective_blocks(context, metadata, admitted_fa, failed, state_ids)
+            return
 
         # 禁止新增复用时也必须消费已提交状态，保证状态与 token 位置一致。
         self._restore_cross_step_states(context, metadata, names, fa_ids, block_size)
@@ -3269,15 +3719,25 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context = getattr(self, "_kvb_fa_context", None)
         if context is not None:
             context.kvb_fa_reuse = {}
+        if getattr(self, "_history", None) is not None:
+            self._history.loaded.clear()
+            if context is not None:
+                context.kvb_history = None
         self._kvb_fa_context = None
         self.kvb_denoised_states.clear()
         self._kvb_processed_metadata = None
         super().clear_connector_metadata()
 
+    def _discard_selective(self, rid):
+        if getattr(self, "_history", None) is not None:
+            self._history.discard(rid)
+            self._selective_carry.pop(rid, None)
+
     def get_finished(self, finished_req_ids):
         """删除已结束请求的跨步状态，再收集父类传输完成信息。"""
         for rid in finished_req_ids:
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
+            self._discard_selective(rid)
         sending, receiving = super().get_finished(finished_req_ids)
         if self._end_prefix_results:
             receiving = set(receiving or ()) | self._end_prefix_results.keys()
@@ -3302,3 +3762,4 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
         for rid in request_ids or ():
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
+            self._discard_selective(rid)
