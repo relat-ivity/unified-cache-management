@@ -606,6 +606,9 @@ class KVCacheLayoutKVB:
 class GDNHistory:
     """Use spare registered staging slots. No change to the live vLLM page ABI."""
 
+    # Reuse a page-aligned workspace across all blocks in a save.
+    _PACK_BYTES = 256 * 1024 * 1024
+
     def __init__(self, owner, staging):
         self.staging = staging
         self.length = owner.kvb_reuse_block_size
@@ -705,9 +708,10 @@ class GDNHistory:
         for rid, targets in capture["targets"].items():
             for base, key in sorted(targets.items()):
                 parts = self.partial.pop((rid, base), {})
+                captured = capture["rows"].pop((rid, base), {})
                 if rid in failed:
                     continue
-                for name, pieces in capture["rows"].get((rid, base), {}).items():
+                for name, pieces in captured.items():
                     parts.setdefault(name, []).extend(pieces)
                 if set(parts) != set(self.names):
                     continue
@@ -722,22 +726,47 @@ class GDNHistory:
                 elif length < self.length:
                     self.partial[rid, base] = parts
 
+    def _stage_block(self, pieces, slot, workspace):
+        # Preserve the V1 layer-major byte stream, including zero padding on
+        # the last page. A piece can span several pages or prefill steps.
+        sources = (piece.view(torch.uint8).view(-1) for piece in pieces)
+        source = next(sources)
+        remaining = self.elements * 2
+        widths = [b.size(1) for b in self.staging.buffers]
+        for page in range(0, self.pages, workspace.size(0)):
+            tile = workspace[: self.pages - page]
+            dst = tile.view(-1)
+            valid = min(remaining, dst.numel())
+            offset = 0
+            while offset < valid:
+                if not source.numel():
+                    source = next(sources)
+                count = min(valid - offset, source.numel())
+                dst[offset : offset + count].copy_(source[:count])
+                source = source[count:]
+                offset += count
+            remaining -= valid
+            if valid < dst.numel():
+                dst[valid:].zero_()
+            start = slot + page
+            for buf, part in zip(self.staging.buffers, tile.split(widths, dim=1)):
+                buf[start : start + tile.size(0)].copy_(part)
+
     def save(self, owner, context):
         # Complete the ordinary checkpoint transfers before reusing these slots.
         blocks = list(self._complete_blocks(owner, context))
         capacity = self.staging.load_num_blocks // self.pages
         if not blocks or not capacity:
             return
+        tile_pages = min(self.pages, max(1, self._PACK_BYTES // self.page_bytes))
+        workspace = self.staging.buffers[0].new_empty((tile_pages, self.page_bytes))
         for first in range(0, len(blocks), capacity):
             batch = blocks[first : first + capacity]
             keys = [key for cut, _ in batch for key in self.keys(owner, cut)]
             n = len(keys)
-            buf = self.staging.buffers[0].new_zeros((len(batch), self.pages * self.page_bytes))
             for i, (_, pieces) in enumerate(batch):
-                torch.cat(pieces, out=buf[i, : self.elements * 2].view(torch.bfloat16).view(-1, self.width))
-            packed = buf.view(n, self.page_bytes)
-            for b, part in zip(self.staging.buffers, packed.split([b.size(1) for b in self.staging.buffers], dim=1)):
-                b[:n].copy_(part)
+                self._stage_block(pieces, i * self.pages, workspace)
+                pieces.clear()
             event = owner._get_dump_event_handle()
             try:
                 ptrs = self.staging.extract_block_addrs(range(n))
