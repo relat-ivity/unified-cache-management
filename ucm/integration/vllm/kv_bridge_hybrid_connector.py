@@ -390,20 +390,34 @@ class RotaryEmbedding3D:
         return cos.unsqueeze(-2), sin.unsqueeze(-2)
 
     def shift(self, key, delta_positions):
-        """按 token 位置差旋转 K，key 形状为 [..., heads, dim]。"""
-        if self.head_dim > key.shape[-1]:
-            raise ValueError("rotary dimension exceeds key head dimension")
+        """Rotate K for arbitrary per-token shifts."""
         if delta_positions.dtype not in (torch.int32, torch.int64):
             raise TypeError("RoPE relative positions must be integer tensors")
         delta_positions = delta_positions.to(device=key.device, dtype=torch.long)
+        return self.apply_phase(key, *self._get_cos_sin(delta_positions))
+
+    def constant_phase(self, shift, device):
+        """The descriptor already contains the signed shift on the host."""
+        if self.cos_sin_cached.device != device:
+            self.device = device
+            self.cos_sin_cached = self.cos_sin_cached.to(device)
+        if abs(shift) >= len(self.cos_sin_cached):
+            self._build_cache(abs(shift) + 1)
+        cos, sin = self.cos_sin_cached[abs(shift)].float().chunk(2, dim=-1)
+        return cos, -sin if shift < 0 else sin
+
+    def apply_phase(self, key, cos, sin):
+        if self.head_dim > key.shape[-1]:
+            raise ValueError("rotary dimension exceeds key head dimension")
         orig_dtype = key.dtype
         key_f32 = key[..., : self.head_dim].float()
-        cos, sin = self._get_cos_sin(delta_positions)
         cos, sin = cos.float(), sin.float()
         x1, x2 = key_f32.chunk(2, dim=-1)
         o1 = x1 * cos - x2 * sin
         o2 = x1 * sin + x2 * cos
         output = torch.cat((o1, o2), dim=-1).to(orig_dtype)
+        if self.head_dim == key.shape[-1]:
+            return output
         # 仅修正 head 的旋转部分，其余维度保持原值。
         return torch.cat((output, key[..., self.head_dim :]), dim=-1)
 
@@ -996,6 +1010,40 @@ class KVBPrefillStats:
         )
 
 
+class KVBProfile:
+    """One rank-zero dispatch. Resolve stream events only after normal cleanup sync."""
+
+    def __init__(self, request_ids):
+        self.requests = ",".join(request_ids)
+        self.fia_calls = self.fia_rows = 0
+        self.host_ms = defaultdict(float)
+        self.events = []
+        self.last_host = time.perf_counter()
+
+    def host_mark(self, name):
+        now = time.perf_counter()
+        self.host_ms[name] += (now - self.last_host) * 1000
+        self.last_host = now
+
+    def mark(self, name=None):
+        event = torch.npu.Event(enable_timing=True)
+        event.record()
+        if name is not None:
+            self.events.append((name, self.last_event, event))
+        self.last_event = event
+
+    def log(self):
+        device_ms = defaultdict(float)
+        for name, start, end in self.events:
+            device_ms[name] += start.elapsed_time(end)
+        logger.info(
+            "KVB PROFILE requests=%s kvb_fia_calls=%d virtual_rows=%d host_ms=[%s] stream_ms=[%s]",
+            self.requests, self.fia_calls, self.fia_rows,
+            " ".join(f"{k}={v:.2f}" for k, v in self.host_ms.items()),
+            " ".join(f"{k}={v:.2f}" for k, v in device_ms.items()),
+        )
+
+
 @dataclass
 class KVBWorkerMetadata(UCMWorkerMetadata):
     end_prefix_loads: dict[str, bool] = field(default_factory=dict)
@@ -1492,6 +1540,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_selective_layers, self.kvb_selective_ratios = self._get_selective_layer_plan()
         self._selective_carry = {}
         self._prefill_stats: dict[str, KVBPrefillStats] = {}
+        self._profile_enabled = current_platform.device_type == "npu" and self.launch_config.get("kvb_profile") is True
+        self._profile = None
         self._history = None
         logger.info("KVB selective target=%g layers=%d", self.kvb_selective_recompute_ratio,
                     len(self.kvb_selective_layers))
@@ -2724,12 +2774,21 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
+        profile = getattr(self, "_profile", None)
+        if profile:
+            profile.host_mark("forward")
         self._save_prefix(metadata)
+        if profile:
+            profile.host_mark("prefix_save")
         context = self._kvb_fa_context
         self._record_prefill_stats(metadata, context)
         if getattr(self, "_history", None) is not None:
             self._history.save(self, context)
+        if profile:
+            profile.host_mark("history_save")
         self._save_recompute_checkpoints(metadata, context)
+        if profile:
+            profile.host_mark("checkpoint_save")
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
             name for group in self._kv_cache_config.kv_cache_groups
@@ -2776,6 +2835,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                             rid, point.tokens, size, point.key.hex())
             except Exception as exc:  # noqa: BLE001 - failed commits must not interrupt inference
                 logger.warning("KVB END commit save failed request=%s error=%s", rid, exc)
+        if profile:
+            profile.host_mark("end_save")
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """加载前缀及 chunk，等待所有已提交任务，再校验并发布复用信息。"""
@@ -2783,10 +2844,20 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # 同一个 dispatch 只处理一次，避免重复加载及重置临时状态。
         if metadata is self._kvb_processed_metadata:
             return
+        profile = None
+        if getattr(self, "_profile_enabled", False) and self.tp_rank % self.tp_size == 0:
+            requests = [
+                rid for rid, req in metadata.request_meta.items() if req.prefill_span or req.end_prefix_load
+            ]
+            if requests:
+                profile = KVBProfile(requests)
+        self._profile = profile
         self._load_prefix(metadata)
         for rid, request in metadata.request_meta.items():
             if getattr(request, "end_prefix_load", None) is not None:
                 self._end_prefix_results[rid] = self._load_end_prefix(rid, request)
+        if profile:
+            profile.host_mark("prefix_load")
         self._kvb_processed_metadata = metadata
         self.kvb_denoised_states.clear()
         if not hasattr(self, "kvb_cross_step_states"):
@@ -2795,6 +2866,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_fa_cache = {}
         self._kvb_fa_context = forward_context
         if forward_context is not None:
+            forward_context.kvb_profile = profile
             forward_context.kvb_fa_reuse = {}
             forward_context.kvb_beta_correction = self.kvb_beta_correction
         self._kvb_restored_cross_step_states = {}
@@ -2854,6 +2926,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             history.start(forward_context, metadata)
         if not jobs:
             self._prepare_reuse_masks_and_metadata(forward_context, metadata, set())
+            if profile:
+                profile.host_mark("prepare")
             return
         # 临时容量不足时关闭本轮新增命中，已提交跨步状态仍会恢复。
         if count > self.kv_cache_layout_kvb.load_num_blocks:
@@ -2865,6 +2939,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             self._prepare_reuse_masks_and_metadata(
                 forward_context, metadata, {(j[0], j[1]) for rows in consumers.values() for j in rows}
             )
+            if profile:
+                profile.host_mark("prepare")
             return
         self.device.synchronize()
         pending, failed = [], set()
@@ -2916,10 +2992,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 logger.warning(
                     "KVB wait failed for %s chunk %s: %s", job[0], job[1], exc
                 )
+        if profile:
+            profile.host_mark("chunk_load")
         if cut_pending:
             self._recompute_loads = self._finish_recompute_loads(cut_task, cut_pending, cut_keys, cut_ptrs)
+        if profile:
+            profile.host_mark("checkpoint_wait")
         if history is not None:
             history.finish(self)
+        if profile:
+            profile.host_mark("history_wait_pack")
+            profile.mark()
         if cut_started is not None:
             logger.debug(
                 "KVB RECOMPUTE checkpoint load requested_pages=%d loaded_pages=%d elapsed_ms=%.2f",
@@ -2937,6 +3020,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     "KVB postprocess failed for %s chunk %s: %s", job[0], job[1], exc
                 )
         self._prepare_reuse_masks_and_metadata(forward_context, metadata, failed)
+        if profile:
+            profile.mark("prepare")
+            profile.host_mark("prepare")
 
     def _submit_optional_recompute_load(self, scoped_keys, pointers):
         # Optional pages use separate keys and a local fallback. Keep their
@@ -2984,6 +3070,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
         cache_group = self._kv_cache_config.kv_cache_groups[group.group_id]
         spec_map = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        phase = None
         for name in cache_group.layer_names:
             if name not in self.kv_caches:
                 continue  # 该层可能由流水线中的其他 worker 持有
@@ -3023,14 +3110,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             src_v = temp_v.reshape(-1, *value.shape[2:])[offset : offset + length]
             if src_k.shape[0] != length or src_v.shape[0] != length:
                 raise ValueError("KVB source range outside loaded K/V")
-            # K 按目标减源的位置差旋转，V 保留原值。
+            # A rotated K owns its storage. Only views into staging need a copy.
             if chunk.shift:
-                delta_positions = torch.full(
-                    (length,), chunk.shift, dtype=torch.long, device=key.device
-                )
-                src_k = self.rotary_emb_3d.shift(src_k, delta_positions)
-            # 拥有独立副本，禁止提前按整块覆盖目标缓存；FA 在投影后合并。
-            src_k, src_v = src_k.clone(), src_v.clone()
+                if phase is None or phase[0].device != key.device:
+                    phase = self.rotary_emb_3d.constant_phase(chunk.shift, key.device)
+                src_k = self.rotary_emb_3d.apply_phase(src_k, *phase)
+            else:
+                src_k = src_k.clone()
+            src_v = src_v.clone()
             if is_next_step_fa_chunk:
                 future = self.kvb_next_step_fa_cache.setdefault(
                     (request_id, chunk.chunk_hash, start), {}
@@ -3812,6 +3899,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """等待后处理结束，清理本轮临时数据并释放已消费的跨步记录。"""
         if self.kv_cache_layout_kvb is not None:
             self.device.synchronize()
+            if self._profile is not None:
+                self._profile.log()
+        self._profile = None
         # 所有层保存后续状态后才释放旧记录，已被新记录替换时不误删。
         for rid, cross_step_state in getattr(self, "_kvb_restored_cross_step_states", {}).items():
             if (
@@ -3824,6 +3914,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         getattr(self, "kvb_fa_cache", {}).clear()
         context = getattr(self, "_kvb_fa_context", None)
         if context is not None:
+            context.kvb_profile = None
             context.kvb_fa_reuse = {}
         if getattr(self, "_history", None) is not None:
             self._history.loaded.clear()

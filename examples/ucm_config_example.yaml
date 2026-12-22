@@ -27,6 +27,9 @@ kvb_beta_correction: true
 # Requires beta correction, recomputation heads and a matching Ascend worker.
 # Warm the source chunks again to populate the additional GDN history pages.
 kvb_selective_recompute_ratio: 0.15
+# Optional rank-zero prefill profiling. KVB PROFILE reports per-dispatch
+# host and NPU stream times (overlapping) and KVB FIA calls/virtual rows.
+kvb_profile: false
 
 ucm_connectors:
   - ucm_connector_name: "UcmPipelineStore"
