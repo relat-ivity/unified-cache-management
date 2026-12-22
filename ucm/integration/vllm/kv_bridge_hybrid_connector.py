@@ -937,6 +937,63 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
     history_targets: dict[int, bytes] = field(default_factory=dict)
     # KVB-only FA tail. Never register a partial physical page as a prefix.
     tail_pages: tuple[tuple[int, bytes, int], ...] = ()
+    # CPU-only progress, including dense steps without a KVB forward context.
+    prefill_span: tuple[int, int, int] | None = None
+    hbm_prefix_tokens: int = 0
+
+
+@dataclass
+class KVBPrefillStats:
+    """Accumulate only host counters. Never hold a forward context across steps."""
+
+    prefix: int
+    hit_tokens: int = 0
+    head: int = 0
+    candidates: int = 0
+    retained: int = 0
+    fallback: int = 0
+    fa_skipped: int = 0
+    gdn_skipped: int = 0
+
+    def record(self, context, rid):
+        # Admission is shared across GDN layers. A continuation contributes
+        # only its own suffix, even if the head ran in an earlier step.
+        layers = getattr(context, "kvb_gdn_meta", {})
+        for hit in next(iter(layers.values()), {}).get(rid, ()):
+            cut = hit["recompute_until"]
+            head = max(0, cut - hit["checkpoint_start"]) if hit["destination_start"] == cut else 0
+            self.head += head
+            self.hit_tokens += head + hit["length"]
+        self.fallback += getattr(context, "kvb_selective_fallback", {}).get(rid, 0)
+        # Layer dictionaries are populated in forward order. Report the
+        # final FA budget and actual last FA/GDN skips, never a layer sum.
+        selections = (getattr(context, "kvb_selection_stats", None) or {}).get(rid)
+        if selections:
+            candidates, _, retained = next(reversed(selections.values()))
+            self.candidates += candidates
+            self.retained += retained
+        stats = getattr(context, "kvb_reuse_stats", None) or {}
+        self.fa_skipped += next(reversed(stats.get("fa", {}).values()), {}).get(rid, 0)
+        self.gdn_skipped += next(reversed(stats.get("mamba", {}).values()), {}).get(rid, 0)
+
+    def log(self, rid, total, request, block_size):
+        if request.end_prefix_resumed:
+            source = "END"
+        else:
+            hbm = min(request.hbm_prefix_tokens, self.prefix)
+            source = f"hbm={hbm} external={self.prefix - hbm}"
+        selection = (
+            f"{self.retained}/{self.candidates} ({self.retained / self.candidates:.1%})"
+            if self.candidates else "n/a"
+        )
+        fallback = f" head_fallback_tokens={self.fallback}" if self.fallback else ""
+        logger.info(
+            "KVB REUSE request=%s total_tokens=%d prefix_hit_tokens=%d (%s) "
+            "kvb_hit_blocks=%g kvb_hit_tokens=%d head_recompute_tokens=%d "
+            "selective_recomputed=%s%s last_fa_skipped=%d last_gdn_skipped=%d",
+            rid, total, self.prefix, source, self.hit_tokens / block_size, self.hit_tokens,
+            self.head, selection, fallback, self.fa_skipped, self.gdn_skipped,
+        )
 
 
 @dataclass
@@ -1434,6 +1491,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
         self.kvb_selective_layers, self.kvb_selective_ratios = self._get_selective_layer_plan()
         self._selective_carry = {}
+        self._prefill_stats: dict[str, KVBPrefillStats] = {}
         self._history = None
         logger.info("KVB selective target=%g layers=%d", self.kvb_selective_recompute_ratio,
                     len(self.kvb_selective_layers))
@@ -1629,7 +1687,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def _match_end_prefix(self, request, meta, hit_tokens):
         if not self.chunk_end_token_ids:
-            logger.info(
+            logger.debug(
                 "KVB END skip request=%s reason=no_end_token_ids", request.request_id
             )
             return None
@@ -1639,30 +1697,30 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             or _request_has_extra_hash_semantics(request)
             or getattr(request, "skip_reading_prefix_cache", False)
         ):
-            logger.info("KVB END skip request=%s reason=unsupported_request", request.request_id)
+            logger.debug("KVB END skip request=%s reason=unsupported_request", request.request_id)
             return None
         points = list(end_prefixes(
             request.all_token_ids[:request.num_prompt_tokens], self.block_size,
             self.chunk_end_token_ids, self.request_hasher, self._end_prefix_namespace,
         ))
         if not points:
-            logger.info("KVB END skip request=%s reason=no_end_token", request.request_id)
+            logger.debug("KVB END skip request=%s reason=no_end_token", request.request_id)
             return None
         rejected_key = getattr(request, "_ucm_end_prefix_rejected_key", None)
         if points[-1].tokens > hit_tokens and points[-1].key != rejected_key:
             meta.end_prefix_save = points[-1]
             block, offset = divmod(points[-1].tokens, self.block_size)
-            logger.info(
+            logger.debug(
                 "KVB END save plan request=%s tokens=%d block=%d offset=%d key=%s",
                 request.request_id, points[-1].tokens, block, offset, points[-1].key.hex(),
             )
         if rejected_key is not None:
-            logger.info("KVB END skip request=%s reason=previous_load_failure", request.request_id)
+            logger.debug("KVB END skip request=%s reason=previous_load_failure", request.request_id)
             return None
         candidates = [point for point in reversed(points)
                       if hit_tokens < point.tokens < request.num_tokens]
         if not candidates:
-            logger.info(
+            logger.debug(
                 "KVB END skip request=%s reason=covered_prefix_or_logits prefix_tokens=%d end_points=%d",
                 request.request_id, hit_tokens, len(points),
             )
@@ -1681,7 +1739,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             logger.warning("KVB END lookup failed request=%s error=%s", request.request_id, exc)
             return None
         if point is None:
-            logger.info(
+            logger.debug(
                 "KVB END miss request=%s candidates=%d prefix_tokens=%d "
                 "namespace=%s queried_end_points=%s",
                 request.request_id, len(candidates), hit_tokens,
@@ -1689,7 +1747,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 [(candidate.tokens, candidate.key.hex()) for candidate in candidates],
             )
         else:
-            logger.info(
+            logger.debug(
                 "KVB END candidate request=%s tokens=%d awaiting_load=True key=%s",
                 request.request_id, point.tokens, point.key.hex(),
             )
@@ -1794,7 +1852,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
         meta = self.requests_meta.get(request.request_id)
         if meta is None:
-            logger.info("KVB END skip request=%s reason=no_prefix_metadata", request.request_id)
+            logger.debug("KVB END skip request=%s reason=no_prefix_metadata", request.request_id)
             return matched, async_load
         meta = KVBRequestMeta(
             **{
@@ -1817,7 +1875,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 meta.end_prefix_hbm_tokens = num_computed_tokens
                 request._ucm_end_prefix_pending = point
         else:
-            logger.info(
+            logger.debug(
                 "KVB END skip request=%s reason=existing_prefix_load hbm_tokens=%d async_load=%s",
                 request.request_id, num_computed_tokens, async_load,
             )
@@ -1847,10 +1905,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             meta.cache_write_limit = limit_kvb_cache_writes(request, limit)
         elif meta.cache_write_limit is not None:
             meta.cache_write_limit = limit_kvb_cache_writes(request, num_computed_tokens + matched)
-        if not meta.load_chunk_meta and not meta.mamba_load_chunk_meta:
-            logger.info(
-                "KVB REUSE request=%s fa_blocks=0 mamba_blocks=0", request.request_id
-            )
         # chunk 命中仅生成候选，不增加 scheduler 认为已计算的 token 数。
         return matched, async_load
 
@@ -2032,7 +2086,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 meta.end_prefix_resumed = True
                 meta.total_hit_block_num = meta.hbm_hit_block_num = 0
                 meta.cache_write_limit = limit_kvb_cache_writes(request, 0)
-                logger.info(
+                logger.debug(
                     "KVB END hit request=%s tokens=%d hbm_candidate_tokens=%d private_pages=True "
                     "block=%d offset=%d key=%s",
                     rid, meta.token_processed, meta.end_prefix_hbm_tokens,
@@ -2311,6 +2365,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             group_vllm_block_ids=[list(ids) for ids in req_meta.group_vllm_block_ids],
             fa_lookahead_chunk_meta=future_fa,
             reset_kvb_state=incoming_block_ids_are_full,
+            prefill_span=(step_start, step_end, req_meta.num_token_ids) if step_start < step_end else None,
+            hbm_prefix_tokens=hbm_hit_tokens,
             cache_write_limit=req_meta.cache_write_limit,
             private_prefill=(
                 req_meta.cache_write_limit is not None
@@ -2644,12 +2700,33 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 len(batch), (time.perf_counter() - started) * 1000,
             )
 
+    def _record_prefill_stats(self, metadata, context):
+        if self.tp_rank % self.tp_size:
+            return
+        for rid, request in metadata.request_meta.items():
+            if not request.prefill_span:
+                continue
+            if rid in self._connector_worker_meta.load_failed_reqs:
+                self._prefill_stats.pop(rid, None)
+                continue
+            start, end, total = request.prefill_span
+            stats = self._prefill_stats.get(rid)
+            if stats is None:
+                stats = KVBPrefillStats(prefix=start)
+            stats.record(context, rid)
+            if end == total:
+                self._prefill_stats.pop(rid, None)
+                stats.log(rid, total, request, self.kvb_reuse_block_size)
+            else:
+                self._prefill_stats[rid] = stats
+
     def wait_for_save(self):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
         self._save_prefix(metadata)
         context = self._kvb_fa_context
+        self._record_prefill_stats(metadata, context)
         if getattr(self, "_history", None) is not None:
             self._history.save(self, context)
         self._save_recompute_checkpoints(metadata, context)
@@ -2695,7 +2772,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 commit = self.kv_cache_layout_kvb.buffers[0][0, :len(data)]
                 commit.copy_(torch.tensor(list(data), dtype=torch.uint8))
                 self._end_prefix_io([point.key], write=True)
-                logger.info("KVB END saved request=%s tokens=%d bytes_per_rank=%d key=%s",
+                logger.debug("KVB END saved request=%s tokens=%d bytes_per_rank=%d key=%s",
                             rid, point.tokens, size, point.key.hex())
             except Exception as exc:  # noqa: BLE001 - failed commits must not interrupt inference
                 logger.warning("KVB END commit save failed request=%s error=%s", rid, exc)
@@ -3758,6 +3835,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         super().clear_connector_metadata()
 
     def _discard_selective(self, rid):
+        self._prefill_stats.pop(rid, None)
         if getattr(self, "_history", None) is not None:
             self._history.discard(rid)
             self._selective_carry.pop(rid, None)
