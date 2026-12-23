@@ -1551,6 +1551,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._prefill_stats: dict[str, KVBPrefillStats] = {}
         self._profile_enabled = current_platform.device_type == "npu" and self.launch_config.get("kvb_profile") is True
         self._fused_gdn = self.launch_config.get("kvb_fused_gdn", True) is True
+        # Shared across prefill steps on this worker. Never retry a kernel
+        # rejected by the local Ascend compiler for exceeding the UB limit.
+        self._kvb_disabled_kernels = set()
         self._profile = None
         self._history = None
         logger.info("KVB selective target=%g layers=%d fused_gdn=%s profile=%s", self.kvb_selective_recompute_ratio,
@@ -3536,6 +3539,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             add(index, rid, first, end, spans, layers, future, fixed=not complete)
         if candidates:
             context.kvb_selective = {
+                "disabled_kernels": getattr(self, "_kvb_disabled_kernels", set()),
                 "layers": self.kvb_selective_layers,
                 "ratios": self.kvb_selective_ratios,
                 "candidates": candidates,
