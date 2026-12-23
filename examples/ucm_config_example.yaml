@@ -27,8 +27,11 @@ kvb_beta_correction: true
 # Requires beta correction, recomputation heads and a matching Ascend worker.
 # Warm the source chunks again to populate the additional GDN history pages.
 kvb_selective_recompute_ratio: 0.15
+# Fuse width-4 sparse convolution and gate updates on Ascend. Set false for the reference path.
+kvb_fused_gdn: true
 # Optional rank-zero prefill profiling. KVB PROFILE reports per-dispatch
-# host and NPU stream times (overlapping) and KVB FIA calls/virtual rows.
+# host wall time, per-stage host submission (including waits) and NPU stream
+# intervals. These timelines overlap. Use kvb_profile: false for TTFT runs.
 kvb_profile: false
 
 ucm_connectors:

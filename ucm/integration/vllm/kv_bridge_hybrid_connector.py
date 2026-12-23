@@ -1017,7 +1017,9 @@ class KVBProfile:
         self.requests = ",".join(request_ids)
         self.fia_calls = self.fia_rows = 0
         self.host_ms = defaultdict(float)
+        self.submit_ms = defaultdict(float)
         self.events = []
+        self.last_event = None
         self.last_host = time.perf_counter()
 
     def host_mark(self, name):
@@ -1028,19 +1030,26 @@ class KVBProfile:
     def mark(self, name=None):
         event = torch.npu.Event(enable_timing=True)
         event.record()
-        if name is not None:
+        now = time.perf_counter()
+        if self.last_event is not None:
+            name = name or "dispatch_gap"
             self.events.append((name, self.last_event, event))
+            self.submit_ms[name] += (now - self.last_submit) * 1000
         self.last_event = event
+        self.last_submit = now
 
     def log(self):
         device_ms = defaultdict(float)
         for name, start, end in self.events:
             device_ms[name] += start.elapsed_time(end)
         logger.info(
-            "KVB PROFILE requests=%s kvb_fia_calls=%d virtual_rows=%d host_ms=[%s] stream_ms=[%s]",
+            "KVB PROFILE requests=%s kvb_fia_calls=%d virtual_rows=%d host_ms=[%s] stream_ms=[%s] "
+            "stream_total_ms=%.2f submit_ms=[%s]",
             self.requests, self.fia_calls, self.fia_rows,
             " ".join(f"{k}={v:.2f}" for k, v in self.host_ms.items()),
             " ".join(f"{k}={v:.2f}" for k, v in device_ms.items()),
+            sum(device_ms.values()),
+            " ".join(f"{k}={v:.2f}" for k, v in self.submit_ms.items()),
         )
 
 
@@ -1541,10 +1550,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._selective_carry = {}
         self._prefill_stats: dict[str, KVBPrefillStats] = {}
         self._profile_enabled = current_platform.device_type == "npu" and self.launch_config.get("kvb_profile") is True
+        self._fused_gdn = self.launch_config.get("kvb_fused_gdn", True) is True
         self._profile = None
         self._history = None
-        logger.info("KVB selective target=%g layers=%d", self.kvb_selective_recompute_ratio,
-                    len(self.kvb_selective_layers))
+        logger.info("KVB selective target=%g layers=%d fused_gdn=%s profile=%s", self.kvb_selective_recompute_ratio,
+                    len(self.kvb_selective_layers), self._fused_gdn, self._profile_enabled)
         self._end_prefix_dispatch = {}
         self._end_prefix_waiting = {}
         self._end_prefix_results = {}
@@ -2776,6 +2786,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         metadata = self._get_connector_metadata()
         profile = getattr(self, "_profile", None)
         if profile:
+            profile.mark("forward_tail")
             profile.host_mark("forward")
         self._save_prefix(metadata)
         if profile:
@@ -2867,6 +2878,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._kvb_fa_context = forward_context
         if forward_context is not None:
             forward_context.kvb_profile = profile
+            forward_context.kvb_fused_gdn = getattr(self, "_fused_gdn", False)
             forward_context.kvb_fa_reuse = {}
             forward_context.kvb_beta_correction = self.kvb_beta_correction
         self._kvb_restored_cross_step_states = {}
@@ -2928,6 +2940,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             self._prepare_reuse_masks_and_metadata(forward_context, metadata, set())
             if profile:
                 profile.host_mark("prepare")
+                profile.mark()
             return
         # 临时容量不足时关闭本轮新增命中，已提交跨步状态仍会恢复。
         if count > self.kv_cache_layout_kvb.load_num_blocks:
@@ -2941,6 +2954,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             )
             if profile:
                 profile.host_mark("prepare")
+                profile.mark()
             return
         self.device.synchronize()
         pending, failed = [], set()
@@ -3898,8 +3912,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # 后处理算子可能仍引用临时视图，等待设备执行完成后再清理。
         """等待后处理结束，清理本轮临时数据并释放已消费的跨步记录。"""
         if self.kv_cache_layout_kvb is not None:
+            if self._profile is not None:
+                self._profile.host_mark("before_cleanup")
             self.device.synchronize()
             if self._profile is not None:
+                self._profile.host_mark("cleanup_wait")
                 self._profile.log()
         self._profile = None
         # 所有层保存后续状态后才释放旧记录，已被新记录替换时不误删。
@@ -3915,6 +3932,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context = getattr(self, "_kvb_fa_context", None)
         if context is not None:
             context.kvb_profile = None
+            context.kvb_fused_gdn = False
             context.kvb_fa_reuse = {}
         if getattr(self, "_history", None) is not None:
             self._history.loaded.clear()
