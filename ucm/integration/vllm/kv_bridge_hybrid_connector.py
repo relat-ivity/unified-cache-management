@@ -87,58 +87,38 @@ def adaptive_head_policy(config, size, head):
         raise ValueError("kvb_adaptive_recompute_ratio must be a number in [0, 1]")
     if not ratio:
         return 0.0, (head,)
-    cuts = config.get("kvb_recompute_candidates", [64, 128, 192])
     tile = KVB_GDN_TILE_SIZE
-    if (
-        not isinstance(cuts, (list, tuple)) or len(cuts) < 2
-        or any(type(c) is not int or c < tile or c > size - tile or c % tile for c in cuts)
-        or sorted(set(cuts)) != list(cuts) or cuts[0] != head
-    ):
-        raise ValueError(
-            f"kvb_recompute_candidates must increase from kvb_recompute_tokens in multiples of {tile} "
-            f"with at least {tile} tokens before and after each cut"
-        )
-    if not head <= size * ratio <= cuts[-1]:
-        raise ValueError("Adaptive budget must be between the minimum and maximum head per block")
-    return float(ratio), tuple(cuts)
+    if type(size) is not int or size <= 0 or size % tile:
+        raise ValueError(f"Adaptive KVB block size must be a positive multiple of {tile}")
+    return float(ratio), tuple(range(0, size + 1, tile))
 
 
 def allocate_chunk_heads(scores, cuts, budget):
-    """Maximize cumulative prefix-D gain, allowing exactly one cut per block.
-
-    Scores are cumulative gains above the minimum head. Unknown blocks keep
-    that head. A greedy upgrade can pick the wrong block for uneven cut steps.
-    """
-    base = cuts[0]
-    remaining = budget - len(scores) * base
-    if remaining < 0:
-        raise ValueError("Chunk budget does not cover minimum heads")
-    heads = [base] * len(scores)
-    known = [(i, row) for i, row in enumerate(scores) if row is not None]
-    if not known or remaining < cuts[1] - base:
+    """Spend whole GDN tiles within one chunk, including zero and full heads."""
+    if not scores:
+        return []
+    tile = KVB_GDN_TILE_SIZE
+    count = len(scores)
+    capacity = min(budget // tile, count * (len(cuts) - 1))
+    heads = [0] * count
+    known = [i for i, row in enumerate(scores) if row is not None]
+    # Reserve a proportional share for unscored blocks, distributed evenly.
+    unknown = [i for i, row in enumerate(scores) if row is None]
+    reserved = capacity * len(unknown) // count
+    if unknown:
+        base, extra = divmod(reserved, len(unknown))
+        for j, i in enumerate(unknown):
+            heads[i] = (base + int(j < extra)) * tile
+    if not known:
         return heads
-    unit = math.gcd(*(c - base for c in cuts[1:]))
-    capacity = min(remaining, len(known) * (cuts[-1] - base)) // unit
-    # Track exact tile counts so zero/underflowed gains do not silently
-    # shrink the requested budget when another equally good plan fills it.
-    best = np.full(capacity + 1, -np.inf, dtype=np.float64)
-    best[0] = 0.0
-    choices = np.zeros((len(known), capacity + 1), dtype=np.int32)
-    for j, (_, gains) in enumerate(known):
-        prev = best.copy()
-        for cut, gain in zip(cuts[1:], gains):
-            cost = (cut - base) // unit
-            if cost > capacity:
-                break
-            candidate = prev[:-cost] + gain
-            better = candidate > best[cost:]
-            choices[j, cost:][better] = cut
-            np.maximum(best[cost:], candidate, out=best[cost:])
-    capacity -= int(np.argmax(best[::-1]))
-    for j in reversed(range(len(known))):
-        cut = int(choices[j, capacity]) or base
-        heads[known[j][0]] = cut
-        capacity -= (cut - base) // unit
+    remaining = capacity - reserved
+    # Prefix D is non-increasing. Equal-cost tiles can be ranked directly.
+    # Clamp roundoff and prefer earlier tile indices on ties to keep prefixes.
+    gains = np.diff([scores[i] for i in known], axis=1, prepend=0.0)
+    np.minimum.accumulate(gains, axis=1, out=gains)
+    best = np.argsort(-gains.T.ravel(), kind="stable")[:remaining]
+    for i, n in zip(known, np.bincount(best % len(known), minlength=len(known))):
+        heads[i] = int(n) * tile
     return heads
 
 
@@ -158,16 +138,18 @@ def prefix_d_gains(shards, cuts):
     return sums[..., [c - cuts[0] - 1 for c in cuts[1:]]]
 
 
-def kvb_reuse_size(physical, requested, head):
+def kvb_reuse_size(physical, requested, head, *, adaptive=False):
     """Keep physical-only mode for disabled recomputation and other layouts."""
     if requested is None:
         requested = DEFAULT_KVB_REUSE_BLOCK_SIZE if (
-            physical == KVB_PHYSICAL_BLOCK_SIZE and head == DEFAULT_KVB_RECOMPUTE_TOKENS
+            physical == KVB_PHYSICAL_BLOCK_SIZE and (adaptive or head == DEFAULT_KVB_RECOMPUTE_TOKENS)
         ) else physical
     if type(requested) is not int or requested <= 0 or physical % requested:
         raise ValueError("kvb_reuse_block_size must be a positive divisor of the physical block size")
-    if not head or requested == physical:
+    if (not adaptive and not head) or requested == physical:
         return physical
+    if adaptive:
+        return requested  # adaptive_head_policy validates tile alignment
     if requested % KVB_GDN_TILE_SIZE or not KVB_GDN_TILE_SIZE <= head <= requested - KVB_GDN_TILE_SIZE:
         raise ValueError("Logical KVB blocks require 64-token alignment and at least 64 tokens on each side of the cut")
     return requested
@@ -745,6 +727,8 @@ class GroupChunk:
     source_offset: int
     # 前置状态作为第一个加载 block，后面才是复用范围的实际 blocks。
     has_previous_state: bool = False
+    # Original GDN entry for a zero-token head, even across physical pages.
+    entry_key: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -758,7 +742,7 @@ class LoadChunkMeta:
     # 本 step 使用后半段时，仍可能需要前面 g 来扣除历史入口贡献。
     output_offset: int = 0
     output_length: int = 0
-    # Absolute target position after the extra recomputation, or zero if disabled.
+    # Absolute cut. A zero-token adaptive head starts reuse at destination_start.
     recompute_until: int = 0
     reuse_block_size: int = 0
 
@@ -799,6 +783,7 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
     end_prefix_resumed: bool = False
     end_prefix_attempt: bytes = b""
     recompute_checkpoints: dict[int, tuple[tuple[int, bytes], ...]] = field(default_factory=dict)
+    prefix_d_targets: dict[int, bytes] = field(default_factory=dict)
     # KVB-only FA tail. Never register a partial physical page as a prefix.
     tail_pages: tuple[tuple[int, bytes, int], ...] = ()
 
@@ -1271,7 +1256,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             self.launch_config.get("kvb_recompute_tokens", default_head)
         )
         self.kvb_reuse_block_size = kvb_reuse_size(
-            self.block_size, requested, self.kvb_recompute_tokens
+            self.block_size, requested, self.kvb_recompute_tokens,
+            adaptive=bool(self.launch_config.get("kvb_adaptive_recompute_ratio", 0)),
         )
         self._head_ratio, self._head_cuts = adaptive_head_policy(
             self.launch_config, self.kvb_reuse_block_size, self.kvb_recompute_tokens
@@ -1679,7 +1665,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         block_size = getattr(self, "kvb_reuse_block_size", self.block_size)
         alignment = getattr(self, "kvb_reuse_alignment", block_size)
         logical = block_size < self.block_size
-        recompute = self.kvb_recompute_tokens
+        adaptive = bool(getattr(self, "_head_ratio", 0))
+        recompute = 0 if adaptive else self.kvb_recompute_tokens
         if recompute >= block_size:
             return [], []
 
@@ -1723,16 +1710,19 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 # ids 是覆盖源 token 范围的存储 hashes，不是物理 block IDs。
                 ids = hashes[skip : skip + count]
                 # A block cut supplies the entry state when recomputing a head.
-                previous = group.is_mamba_all and first > 0 and not recompute
+                need_entry = group.is_mamba_all and first > 0 and not recompute
+                previous = need_entry and not adaptive
+                preceding = None
                 if not ids:
                     return 0, ()
-                if previous:
+                if need_entry:
                     # 非零起点的 GDN 需要前一个 checkpoint 来扣除旧入口状态贡献。
                     preceding = (
                         hashes[skip - 1]
                         if skip > 0
                         else old.chunk_previous_block_ids[key][group.group_id]
                     )
+                if previous:
                     if preceding is None:
                         return 0, ()
                     ids = [preceding] + ids
@@ -1748,7 +1738,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 if length <= 0:
                     return 0, ()
                 verified.append(
-                    GroupChunk(group.group_id, bs, tuple(ids[:hits]), offset, previous)
+                    GroupChunk(group.group_id, bs, tuple(ids[:hits]), offset, previous, preceding)
                 )
             # 之前检查的组也裁到最终长度，保留必要的前置 checkpoint。
             trimmed = tuple(
@@ -1768,7 +1758,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         def append_hits(hits, key, src, dst, length, groups):
             # Keep the original contiguous descriptors with recomputation disabled.
-            if not recompute:
+            if not recompute and not adaptive:
                 hits.append(LoadChunkMeta(key, src, dst, length, groups))
                 return
             for index in range(length // block_size):
@@ -1777,9 +1767,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 for group in groups:
                     page, within = divmod(group.source_offset + offset, group.block_size)
                     page_key = group.block_ids[page]
-                    if logical and self.group_manager.groups_by_id[group.group_id].is_mamba_all:
-                        page_key = self._logical_endpoint_key(page_key, within + block_size)
-                    block_groups.append(replace(group, block_ids=(page_key,), source_offset=within))
+                    entry = None
+                    if self.group_manager.groups_by_id[group.group_id].is_mamba_all:
+                        if adaptive:
+                            if within:
+                                entry = self._logical_endpoint_key(page_key, within)
+                            else:
+                                entry = group.block_ids[page - 1] if page else group.entry_key
+                        if logical:
+                            page_key = self._logical_endpoint_key(page_key, within + block_size)
+                    block_groups.append(replace(group, block_ids=(page_key,), source_offset=within, entry_key=entry))
                 hits.append(LoadChunkMeta(
                     key, src + offset, dst + offset, block_size, tuple(block_groups),
                     recompute_until=dst + offset + recompute,
@@ -1798,7 +1795,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             # Keep the same content offset on the target, which can be unaligned.
             dst = current.chunk_start_positions[key] + (src - source_origin)
             length = source_end - src
-            if length and (alignment > block_size or getattr(self, "_head_ratio", 0)):
+            if length and (alignment > block_size or adaptive):
                 # The old GDN plan never jumped over the page containing
                 # the logits token. Exclude it before budgeting as well.
                 prompt_length = getattr(request, "num_prompt_tokens", len(request.all_token_ids))
@@ -1818,21 +1815,25 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             if mamba_length:
                 state_start = len(mamba_hits)
                 append_hits(mamba_hits, key, src, dst, mamba_length, groups)
-                if getattr(self, "_head_ratio", 0):
+                if adaptive:
                     # Plan once before prefill clipping. Both paths must use the
                     # same absolute cuts, including when the target is shifted.
                     blocks = mamba_hits[state_start:]
                     scores = []
                     for block in blocks:
                         endpoint = min(block.groups, key=lambda group: group.group_id).block_ids[0]
-                        score_key = self._recompute_checkpoint_key(endpoint, self._head_cuts[-1])
-                        scores.append(self._head_scores.get(score_key))
+                        scores.append(self._head_scores.get(endpoint))
                     budget = math.floor(self._head_ratio * mamba_length)
                     heads = allocate_chunk_heads(scores, self._head_cuts, budget)
+                    planned_fa, planned_gdn = [], []
                     for i, (block, head) in enumerate(zip(blocks, heads)):
+                        if head == block_size:
+                            continue  # Full computation needs neither FA nor GDN loads.
                         cut = block.destination_start + head
-                        mamba_hits[state_start + i] = replace(block, recompute_until=cut)
-                        fa_hits[fa_start + i] = replace(fa_hits[fa_start + i], recompute_until=cut)
+                        planned_gdn.append(replace(block, recompute_until=cut))
+                        planned_fa.append(replace(fa_hits[fa_start + i], recompute_until=cut))
+                    mamba_hits[state_start:] = planned_gdn
+                    fa_hits[fa_start:fa_start + len(blocks)] = planned_fa
                     logger.info(
                         "KVB ADAPT request=%s chunk_start=%d planned=%d/%d (%.2f%%) budget=%d "
                         "scored_blocks=%d/%d heads=%s",
@@ -2124,6 +2125,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     (group.group_id, cluster.kvcluster_info.tail_keys[group.group_id], tail_end)
                     for group in manager.full_attn_groups
                 )
+        score_targets = {}
+        checkpoints = self._recompute_checkpoint_plan(req_meta, step_start, step_end, score_targets)
         return KVBRequestDispatchMeta(
             load_block_ids=(load_ucm_ids, load_vllm_ids),
             dump_block_ids=(dump_ucm_ids, dump_vllm_ids),
@@ -2142,7 +2145,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             end_prefix_save=save_point,
             end_prefix_resumed=end_prefix_resumed,
             end_prefix_attempt=uuid4().bytes if save_point is not None else b"",
-            recompute_checkpoints=self._recompute_checkpoint_plan(req_meta, step_start, step_end),
+            recompute_checkpoints=checkpoints,
+            prefix_d_targets=score_targets,
             tail_pages=tail_pages,
         )
 
@@ -2165,29 +2169,36 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def _recompute_checkpoint_store_key(self, key):
         return self.request_hasher(key) if self.tp_rank % self.tp_size else key
 
-    def _recompute_checkpoint_plan(self, request, start, end):
+    def _recompute_checkpoint_plan(self, request, start, end, score_targets=None):
         cluster = getattr(request, "new_kv_cluster", None)
         recompute = self.kvb_recompute_tokens
         block_size = getattr(self, "kvb_reuse_block_size", self.block_size)
-        if cluster is None or not 0 < recompute < block_size:
+        adaptive = bool(getattr(self, "_head_ratio", 0))
+        if cluster is None or (not adaptive and not 0 < recompute < block_size):
             return {}
         if request.cache_write_limit is not None:
             end = min(end, request.cache_write_limit)
         info = cluster.kvcluster_info
         alignment = getattr(self, "kvb_reuse_alignment", block_size)
         # Plan cuts and endpoints independently: a step can end between them.
-        points = set()
+        points, score_points = set(), set()
+        internal = [c for c in getattr(self, "_head_cuts", (recompute,)) if 0 < c < block_size]
         for key, origin in info.chunk_start_positions.items():
             first, last = full_source_block_range(origin, info.chunk_lens[key], alignment)
+            if adaptive and first < last and start < first <= end and first % self.block_size:
+                points.add(first)  # Entry for a zero head inside a partial source page.
             for base in range(max(first, start // block_size * block_size), min(last, end), block_size):
-                for offset in getattr(self, "_head_cuts", (recompute,)):
+                for offset in internal:
                     if start < base + offset <= end:
                         points.add(base + offset)
                 endpoint = base + block_size
-                if start < endpoint <= end and endpoint % self.block_size:
-                    points.add(endpoint)
+                if start < endpoint <= end:
+                    if adaptive:
+                        score_points.add(endpoint)
+                    if endpoint % self.block_size:
+                        points.add(endpoint)
         result = {}
-        for cut in sorted(points):
+        for cut in sorted(points | score_points):
             keys = []
             for group in self.group_manager.state_groups:
                 block, offset = divmod(cut - 1, group.block_size)
@@ -2203,7 +2214,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 if cut % block_size:
                     key = self._recompute_checkpoint_key(key, cut % block_size)
                 keys.append((group.group_id, key))
-            if keys:
+            if keys and cut in score_points and score_targets is not None:
+                score_targets[cut] = min(keys)[1]
+            if keys and cut in points:
                 result[cut] = tuple(keys)
         return result
 
@@ -2390,38 +2403,38 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             }
         )
 
-    def _stage_prefix_d(self, metadata, pages):
-        """Read each writable block once, when its largest candidate cut is saved."""
+    def _stage_prefix_d(self, metadata):
+        """Score complete logical blocks, including those ending on physical page boundaries."""
+        failed = getattr(self._connector_worker_meta, "load_failed_reqs", ())
+        targets = [
+            (request.group_vllm_block_ids, position, key)
+            for rid, request in sorted(metadata.request_meta.items()) if rid not in failed
+            for position, key in getattr(request, "prefix_d_targets", {}).items()
+        ]
+        if not targets:
+            return
         size = self.kvb_reuse_block_size
-        lo, hi = self._head_cuts[0], self._head_cuts[-1]
-        groups = defaultdict(dict)
-        for rid, gid, key, names, states, position in pages:
-            if states is not None and position % size == hi:
-                groups[rid, position][gid] = (key, names)
-        keys, rows = [], []
-        # Workers do not have the scheduler's group manager.
-        expected = {
-            gid for gid, group in enumerate(self._kv_cache_config.kv_cache_groups)
+        groups = [
+            (gid, group.layer_names) for gid, group in enumerate(self._kv_cache_config.kv_cache_groups)
             if _is_mamba_all_group(group.kv_cache_spec)
-        }
-        for (rid, position), entries in groups.items():
-            if entries.keys() != expected:
-                continue
-            page, start = divmod(position - hi, self.block_size)
-            tables = metadata.request_meta[rid].group_vllm_block_ids
+        ]
+        keys, rows = [], []
+        for tables, position, key in targets:
+            page, start = divmod(position - size, self.block_size)
             parts = []
-            for gid, (_, names) in entries.items():
+            for gid, names in groups:
                 if page >= len(tables[gid]) or not 0 < tables[gid][page] < self._kv_cache_config.num_blocks:
                     break
                 slot = tables[gid][page]
-                parts.extend(self.kv_caches[name][2][slot, start : start + hi] for name in names)
+                parts.extend(self.kv_caches[name][2][slot, start : start + size] for name in names)
             else:
-                keys.append(entries[min(entries)][0])
-                rows.append(torch.cat(parts, dim=1))
+                if parts:
+                    keys.append(key)
+                    rows.append(torch.cat(parts, dim=1))
         if not rows:
             return
         # Reset the scan at EACH logical block. No K/V gather or scoring on a hit.
-        logs = torch.stack(rows).float().cumsum(dim=1)[:, lo:]
+        logs = torch.stack(rows).float().cumsum(dim=1)
         heads = logs.size(-1)
         # The two P90 interpolation neighbours are in the largest
         # ceil((global_heads - 1) / 10) + 1 values, even if all on one rank.
@@ -2459,6 +2472,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             for gid, key, position in getattr(request, "tail_pages", ()):
                 names = self._kv_cache_config.kv_cache_groups[gid].layer_names
                 pages.append((rid, gid, key, names, None, position))
+        if getattr(self, "_head_ratio", 0):
+            self._stage_prefix_d(metadata)
         if not pages:
             return
         failed = self._connector_worker_meta.load_failed_reqs
@@ -2479,8 +2494,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         ready = self._get_tp_agreed_reuse_flags([page_ready(*page) for page in pages])
         pages = [page for page, accepted in zip(pages, ready) if accepted]
-        if getattr(self, "_head_ratio", 0):
-            self._stage_prefix_d(metadata, pages)
         for start in range(0, len(pages), staging.load_num_blocks):
             batch = pages[start : start + staging.load_num_blocks]
             started = time.perf_counter()
@@ -2618,6 +2631,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         count = 0
         # All logical FA slices of one physical page share a single transfer.
         page_slots = {}
+        shared_entries = {}
         consumers = defaultdict(list)
         for request_id, request in metadata.request_meta.items():
             cut_window = cut_windows.get(request_id)
@@ -2643,10 +2657,18 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         cut_window is not None and cut_window[0] <= chunk.recompute_until < cut_window[1]
                         and len(request.load_chunk_meta) <= chunk_index
                         < len(request.load_chunk_meta) + len(request.mamba_load_chunk_meta)
-                        and 0 < offset < group.block_size
                     ):
-                        block_key = group.block_ids[int(group.has_previous_state) + chunk.output_offset // group.block_size]
-                        key = self._recompute_checkpoint_key(block_key, offset)
+                        if 0 < offset < group.block_size:
+                            block_key = group.block_ids[int(group.has_previous_state) + chunk.output_offset // group.block_size]
+                            key = self._recompute_checkpoint_key(block_key, offset)
+                        elif offset == 0 and getattr(self, "_head_ratio", 0) and group.entry_key is not None:
+                            key = group.entry_key
+                            prior = page_slots.get((request_id, group.group_id, (key,)))
+                            if prior:
+                                shared_entries[request_id, chunk_index, group.group_id] = prior[0]
+                                continue
+                        else:
+                            continue
                         cut_jobs.append((request_id, chunk_index, group.group_id, key))
         if not jobs:
             self._prepare_reuse_masks_and_metadata(forward_context, metadata, set())
@@ -2717,6 +2739,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 "KVB RECOMPUTE checkpoint load requested_pages=%d loaded_pages=%d elapsed_ms=%.2f",
                 len(cut_jobs), len(self._recompute_loads), (time.perf_counter() - cut_started) * 1000,
             )
+        if shared_entries:
+            loaded = {job[-1][0] for job in completed}
+            self._recompute_loads.update({k: slot for k, slot in shared_entries.items() if slot in loaded})
         # 同一 chunk 任一组失败，就跳过该 chunk 的所有加载后处理。
         for job in completed:
             if (job[0], job[1]) in failed:
@@ -2881,7 +2906,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         effective_start = start
         if size != group.block_size and offset not in getattr(self, "_head_cuts", (self.kvb_recompute_tokens,)):
             return
-        if 0 < offset < size:
+        zero_head = offset == 0 and getattr(self, "_head_ratio", 0)
+        if zero_head and chunk.source_start + chunk.output_offset == 0:
+            # The source starts in the zero state. No predecessor to subtract.
+            selected_clean = source_states.float()
+            selected_g = selected_g[0]
+            log_decay = selected_g.float().cumsum(dim=0)[-1:]
+        elif 0 < offset < size or zero_head:
             if cut_slot is None or state.dtype != torch.float32:
                 # Without the entry state, run this block and keep its fresh FA K/V.
                 return
@@ -3195,6 +3226,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 cut = chunk.recompute_until
                 block_offset = (cut - chunk.destination_start) % reuse_size if cut > chunk.destination_start else 0
                 recompute_block_end = cut + reuse_size - block_offset if block_offset else None
+                if getattr(self, "_head_ratio", 0) and cut == chunk.destination_start:
+                    recompute_block_end = cut + reuse_size
                 fa_candidates.append((rid, index, first, last, payload, recompute_block_end))
                 ready.append(bool(valid))
         admitted_fa = []

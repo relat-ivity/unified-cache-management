@@ -15,16 +15,12 @@
 # Changing this option isolates mixed END snapshots across the two policies.
 kvb_reuse_full_pages_only: true
 kvb_reuse_block_size: 512
-# Set to 0 for the physical-page baseline without head recomputation.
+# Fixed head when the adaptive ratio is omitted or 0. Set both to 0 to disable.
 kvb_recompute_tokens: 64
-# Adaptive heads share a budget across the matched blocks of each chunk.
-# The ratio includes the minimum heads. Unused budget stays in the chunk.
-# A block without a cached P90 prefix-decay score uses the minimum head.
-# A missing ratio or 0 keeps fixed heads. The minimum must match kvb_recompute_tokens.
-# Warm source chunks again after changing candidates to populate checkpoints and scores.
-# For 512-token blocks, 25% budgets two 64-token GDN tiles per block on average.
+# Each matched chunk shares a budget rounded down to whole 64-token tiles.
+# Heads range from 0 to the full block in steps of 64. Unscored blocks
+# share their proportional budget evenly. At 25%, 512-token blocks average 128.
 kvb_adaptive_recompute_ratio: 0.25
-kvb_recompute_candidates: [64, 128, 192]
 # GDN reuse only. Store g + log1p(-sigmoid_gate / key_head_dim) in the
 # existing FP32 sidecar. Set false for the original alpha-only baseline.
 # GDN pages and END snapshots are isolated between modes. FA keys stay shared.
