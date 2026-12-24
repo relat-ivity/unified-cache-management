@@ -80,6 +80,84 @@ def validate_kvb_recompute_tokens(value):
     return value
 
 
+def adaptive_head_policy(config, size, head):
+    """Zero (or an omitted ratio) preserves fixed heads and their cache namespace."""
+    ratio = config.get("kvb_adaptive_recompute_ratio", 0)
+    if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+        raise ValueError("kvb_adaptive_recompute_ratio must be a number in [0, 1]")
+    if not ratio:
+        return 0.0, (head,)
+    cuts = config.get("kvb_recompute_candidates", [64, 128, 192])
+    tile = KVB_GDN_TILE_SIZE
+    if (
+        not isinstance(cuts, (list, tuple)) or len(cuts) < 2
+        or any(type(c) is not int or c < tile or c > size - tile or c % tile for c in cuts)
+        or sorted(set(cuts)) != list(cuts) or cuts[0] != head
+    ):
+        raise ValueError(
+            f"kvb_recompute_candidates must increase from kvb_recompute_tokens in multiples of {tile} "
+            f"with at least {tile} tokens before and after each cut"
+        )
+    if not head <= size * ratio <= cuts[-1]:
+        raise ValueError("Adaptive budget must be between the minimum and maximum head per block")
+    return float(ratio), tuple(cuts)
+
+
+def allocate_chunk_heads(scores, cuts, budget):
+    """Maximize cumulative prefix-D gain, allowing exactly one cut per block.
+
+    Scores are cumulative gains above the minimum head. Unknown blocks keep
+    that head. A greedy upgrade can pick the wrong block for uneven cut steps.
+    """
+    base = cuts[0]
+    remaining = budget - len(scores) * base
+    if remaining < 0:
+        raise ValueError("Chunk budget does not cover minimum heads")
+    heads = [base] * len(scores)
+    known = [(i, row) for i, row in enumerate(scores) if row is not None]
+    if not known or remaining < cuts[1] - base:
+        return heads
+    unit = math.gcd(*(c - base for c in cuts[1:]))
+    capacity = min(remaining, len(known) * (cuts[-1] - base)) // unit
+    # Track exact tile counts so zero/underflowed gains do not silently
+    # shrink the requested budget when another equally good plan fills it.
+    best = np.full(capacity + 1, -np.inf, dtype=np.float64)
+    best[0] = 0.0
+    choices = np.zeros((len(known), capacity + 1), dtype=np.int32)
+    for j, (_, gains) in enumerate(known):
+        prev = best.copy()
+        for cut, gain in zip(cuts[1:], gains):
+            cost = (cut - base) // unit
+            if cost > capacity:
+                break
+            candidate = prev[:-cost] + gain
+            better = candidate > best[cost:]
+            choices[j, cost:][better] = cut
+            np.maximum(best[cost:], candidate, out=best[cost:])
+    capacity -= int(np.argmax(best[::-1]))
+    for j in reversed(range(len(known))):
+        cut = int(choices[j, capacity]) or base
+        heads[known[j][0]] = cut
+        capacity -= (cut - base) // unit
+    return heads
+
+
+def prefix_d_gains(shards, cuts):
+    """Exact linearly interpolated P90 over all GDN layers and TP heads.
+
+    Each rank need only retain the upper tail of prefix log-D for each token.
+    Interpolate in D space, then integrate tokens (base, cut].
+    """
+    total = sum(count for count, _ in shards)
+    upper, remainder = divmod(total - 1, 10)  # descending order
+    data = np.concatenate([values for _, values in shards], axis=-1)
+    indices = [upper, upper + int(bool(remainder))]
+    pair = np.exp(-np.partition(-data, indices, axis=-1)[..., indices])
+    curve = pair[..., 0] + (pair[..., 1] - pair[..., 0]) * (remainder / 10)
+    sums = np.cumsum(curve, axis=-1, dtype=np.float64)
+    return sums[..., [c - cuts[0] - 1 for c in cuts[1:]]]
+
+
 def kvb_reuse_size(physical, requested, head):
     """Keep physical-only mode for disabled recomputation and other layouts."""
     if requested is None:
@@ -728,11 +806,14 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
 @dataclass
 class KVBWorkerMetadata(UCMWorkerMetadata):
     end_prefix_loads: dict[str, bool] = field(default_factory=dict)
+    # Rank -> (rank-zero cut keys, local head count, upper tail of prefix log-D).
+    prefix_d_shards: dict[int, tuple[tuple[bytes, ...], int, np.ndarray]] = field(default_factory=dict)
 
     def aggregate(self, other):
         super().aggregate(other)
         for rid, loaded in getattr(other, "end_prefix_loads", {}).items():
             self.end_prefix_loads[rid] = self.end_prefix_loads.get(rid, True) and loaded
+        self.prefix_d_shards.update(getattr(other, "prefix_d_shards", {}))
         return self
 
 
@@ -1192,6 +1273,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_reuse_block_size = kvb_reuse_size(
             self.block_size, requested, self.kvb_recompute_tokens
         )
+        self._head_ratio, self._head_cuts = adaptive_head_policy(
+            self.launch_config, self.kvb_reuse_block_size, self.kvb_recompute_tokens
+        )
+        self._head_scores = OrderedDict()
+        self._pending_prefix_d = None
+        self._ready_prefix_d = {}
+        if self._head_ratio:
+            if vllm_config.parallel_config.pipeline_parallel_size != 1:
+                raise ValueError("Adaptive KVB scoring requires all GDN layers on the same pipeline stage")
+            logger.info("KVB adaptive chunk budget=%.2f%% cuts=%s", 100 * self._head_ratio, self._head_cuts)
         # Subdivide the old reuse window without turning its computed edges
         # into new hits. The physical prefix and storage layouts never change.
         full_pages = self.launch_config.get("kvb_reuse_full_pages_only", True)
@@ -1252,6 +1343,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     ),
                     *((KVB_RECOMPUTE_POLICY, self.kvb_recompute_tokens)
                       if self.kvb_recompute_tokens else ()),
+                    *((b"prefix_d_p90_v1", self._head_ratio, self._head_cuts) if self._head_ratio else ()),
                     *((KVB_LOGICAL_FORMAT, self.kvb_reuse_block_size)
                       if self.kvb_reuse_block_size != self.block_size else ()),
                     # END snapshots can contain mixed states from earlier hits.
@@ -1269,11 +1361,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """注册正常缓存，并建立 chunk 临时布局和 FP32 RoPE 修正缓存。"""
-        if self.kvb_beta_correction and self.chunk_end_token_ids and current_platform.device_type == "npu":
+        if (
+            (self.kvb_beta_correction or self._head_ratio)
+            and self.chunk_end_token_ids and current_platform.device_type == "npu"
+        ):
             # An old Ascend worker would silently write raw g under corrected keys.
             from vllm_ascend.ops import gdn
 
-            if not hasattr(gdn, "kvb_sidecar_log_decay"):
+            if self._head_ratio and not hasattr(gdn, "kvb_recompute_tile_layout"):
+                raise RuntimeError("Adaptive KVB requires the vllm-ascend GDN writer with multi-cut tile support")
+            if self.kvb_beta_correction and not hasattr(gdn, "kvb_sidecar_log_decay"):
                 raise RuntimeError(
                     "kvb_beta_correction requires the updated vllm-ascend GDN writer. "
                     "Update vllm-ascend or set kvb_beta_correction: false."
@@ -1701,9 +1798,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             # Keep the same content offset on the target, which can be unaligned.
             dst = current.chunk_start_positions[key] + (src - source_origin)
             length = source_end - src
-            if alignment > block_size and length:
+            if length and (alignment > block_size or getattr(self, "_head_ratio", 0)):
                 # The old GDN plan never jumped over the page containing
-                # the logits token. Keep that page computed before splitting.
+                # the logits token. Exclude it before budgeting as well.
                 prompt_length = getattr(request, "num_prompt_tokens", len(request.all_token_ids))
                 if dst + length >= prompt_length:
                     length = max(0, (prompt_length - 1 - dst) // alignment * alignment)
@@ -1713,12 +1810,36 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             length, groups = verify_range(key, src, length, fa_groups)
             if not length:
                 continue
+            fa_start = len(fa_hits)
             append_hits(fa_hits, key, src, dst, length, groups)
             # GDN 只取 FA 成功范围内的完整源 blocks，目标位置可以带块内偏移。
             # A missing GDN block leaves FA metadata available for step validation.
             mamba_length, groups = verify_range(key, src, length, state_groups)
             if mamba_length:
+                state_start = len(mamba_hits)
                 append_hits(mamba_hits, key, src, dst, mamba_length, groups)
+                if getattr(self, "_head_ratio", 0):
+                    # Plan once before prefill clipping. Both paths must use the
+                    # same absolute cuts, including when the target is shifted.
+                    blocks = mamba_hits[state_start:]
+                    scores = []
+                    for block in blocks:
+                        endpoint = min(block.groups, key=lambda group: group.group_id).block_ids[0]
+                        score_key = self._recompute_checkpoint_key(endpoint, self._head_cuts[-1])
+                        scores.append(self._head_scores.get(score_key))
+                    budget = math.floor(self._head_ratio * mamba_length)
+                    heads = allocate_chunk_heads(scores, self._head_cuts, budget)
+                    for i, (block, head) in enumerate(zip(blocks, heads)):
+                        cut = block.destination_start + head
+                        mamba_hits[state_start + i] = replace(block, recompute_until=cut)
+                        fa_hits[fa_start + i] = replace(fa_hits[fa_start + i], recompute_until=cut)
+                    logger.info(
+                        "KVB ADAPT request=%s chunk_start=%d planned=%d/%d (%.2f%%) budget=%d "
+                        "scored_blocks=%d/%d heads=%s",
+                        getattr(request, "request_id", ""), dst, sum(heads), mamba_length,
+                        100 * sum(heads) / mamba_length, budget, len(scores) - scores.count(None),
+                        len(scores), {c: heads.count(c) for c in self._head_cuts if c in heads},
+                    )
         return fa_hits, mamba_hits
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
@@ -1739,6 +1860,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def update_connector_output(self, connector_output):
         super().update_connector_output(connector_output)
         worker = getattr(connector_output, "kv_connector_worker_meta", None)
+        shards = getattr(worker, "prefix_d_shards", None)
+        if shards and self._head_ratio:
+            self._record_prefix_d(shards)
         for rid, loaded in getattr(worker, "end_prefix_loads", {}).items():
             request = self._end_prefix_waiting.pop(rid, None)
             if request is None:
@@ -2056,8 +2180,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for key, origin in info.chunk_start_positions.items():
             first, last = full_source_block_range(origin, info.chunk_lens[key], alignment)
             for base in range(max(first, start // block_size * block_size), min(last, end), block_size):
-                if start < base + recompute <= end:
-                    points.add(base + recompute)
+                for offset in getattr(self, "_head_cuts", (recompute,)):
+                    if start < base + offset <= end:
+                        points.add(base + offset)
                 endpoint = base + block_size
                 if start < endpoint <= end and endpoint % self.block_size:
                     points.add(endpoint)
@@ -2076,7 +2201,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 if block_size < self.block_size:
                     key = self._logical_endpoint_key(key, (offset // block_size + 1) * block_size)
                 if cut % block_size:
-                    key = self._recompute_checkpoint_key(key, recompute)
+                    key = self._recompute_checkpoint_key(key, cut % block_size)
                 keys.append((group.group_id, key))
             if keys:
                 result[cut] = tuple(keys)
@@ -2265,6 +2390,62 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             }
         )
 
+    def _stage_prefix_d(self, metadata, pages):
+        """Read each writable block once, when its largest candidate cut is saved."""
+        size = self.kvb_reuse_block_size
+        lo, hi = self._head_cuts[0], self._head_cuts[-1]
+        groups = defaultdict(dict)
+        for rid, gid, key, names, states, position in pages:
+            if states is not None and position % size == hi:
+                groups[rid, position][gid] = (key, names)
+        keys, rows = [], []
+        # Workers do not have the scheduler's group manager.
+        expected = {
+            gid for gid, group in enumerate(self._kv_cache_config.kv_cache_groups)
+            if _is_mamba_all_group(group.kv_cache_spec)
+        }
+        for (rid, position), entries in groups.items():
+            if entries.keys() != expected:
+                continue
+            page, start = divmod(position - hi, self.block_size)
+            tables = metadata.request_meta[rid].group_vllm_block_ids
+            parts = []
+            for gid, (_, names) in entries.items():
+                if page >= len(tables[gid]) or not 0 < tables[gid][page] < self._kv_cache_config.num_blocks:
+                    break
+                slot = tables[gid][page]
+                parts.extend(self.kv_caches[name][2][slot, start : start + hi] for name in names)
+            else:
+                keys.append(entries[min(entries)][0])
+                rows.append(torch.cat(parts, dim=1))
+        if not rows:
+            return
+        # Reset the scan at EACH logical block. No K/V gather or scoring on a hit.
+        logs = torch.stack(rows).float().cumsum(dim=1)[:, lo:]
+        heads = logs.size(-1)
+        # The two P90 interpolation neighbours are in the largest
+        # ceil((global_heads - 1) / 10) + 1 values, even if all on one rank.
+        keep = min(heads, 1 + math.ceil((heads * self.tp_size - 1) / 10))
+        tail = torch.topk(logs, keep, dim=-1, sorted=False).values
+        host = torch.empty(tail.shape, dtype=tail.dtype, device="cpu", pin_memory=tail.device.type != "cpu")
+        host.copy_(tail, non_blocking=True)
+        self._pending_prefix_d = (tuple(keys), heads, host)
+
+    def _record_prefix_d(self, shards):
+        """Merge TP summaries on the scheduler, retaining only gains keyed by source checkpoint."""
+        if set(shards) != set(range(self.tp_size)):
+            return
+        keys = shards[0][0]
+        if any(rank_keys != keys for rank_keys, _, _ in shards.values()):
+            return
+        gains = prefix_d_gains([(heads, data) for _, heads, data in shards.values()], self._head_cuts)
+        for key, row in zip(keys, gains):
+            if np.isfinite(row).all():
+                self._head_scores[key] = tuple(row.tolist())
+                self._head_scores.move_to_end(key)
+                if len(self._head_scores) > MAX_CLUSTER_NUM:
+                    self._head_scores.popitem(last=False)
+
     def _save_recompute_checkpoints(self, metadata, context):
         captured = getattr(context, "kvb_recompute_states", {})
         staging = self.kv_cache_layout_kvb
@@ -2298,6 +2479,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         ready = self._get_tp_agreed_reuse_flags([page_ready(*page) for page in pages])
         pages = [page for page, accepted in zip(pages, ready) if accepted]
+        if getattr(self, "_head_ratio", 0):
+            self._stage_prefix_d(metadata, pages)
         for start in range(0, len(pages), staging.load_num_blocks):
             batch = pages[start : start + staging.load_num_blocks]
             started = time.perf_counter()
@@ -2696,7 +2879,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         cut_slot = self._recompute_loads.get((request_id, chunk_index, group.group_id))
         offset = chunk.recompute_until - start
         effective_start = start
-        if size != group.block_size and offset != self.kvb_recompute_tokens:
+        if size != group.block_size and offset not in getattr(self, "_head_cuts", (self.kvb_recompute_tokens,)):
             return
         if 0 < offset < size:
             if cut_slot is None or state.dtype != torch.float32:
@@ -3256,6 +3439,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """等待后处理结束，清理本轮临时数据并释放已消费的跨步记录。"""
         if self.kv_cache_layout_kvb is not None:
             self.device.synchronize()
+            # Reuse normal cleanup sync. If worker metadata has already been
+            # collected, the next decode step carries these completed scores.
+            if getattr(self, "_pending_prefix_d", None) is not None:
+                keys, heads, host = self._pending_prefix_d
+                self._ready_prefix_d[self.tp_rank % self.tp_size] = (keys, heads, host.numpy())
+                self._pending_prefix_d = None
         # 所有层保存后续状态后才释放旧记录，已被新记录替换时不误删。
         for rid, cross_step_state in getattr(self, "_kvb_restored_cross_step_states", {}).items():
             if (
@@ -3286,11 +3475,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def build_connector_worker_meta(self):
         meta = super().build_connector_worker_meta()
         results = self._end_prefix_results
-        if meta is None and not results:
+        shards = getattr(self, "_ready_prefix_d", {})
+        if meta is None and not results and not shards:
             return None
         self._end_prefix_results = {}
+        self._ready_prefix_d = {}
         base_fields = vars(meta) if meta is not None else {"is_mla": self.is_mla}
-        return KVBWorkerMetadata(**base_fields, end_prefix_loads=results)
+        return KVBWorkerMetadata(**base_fields, end_prefix_loads=results, prefix_d_shards=shards)
 
     def handle_preemptions(self, kv_connector_metadata):
         """处理父类待保存任务，并删除被抢占请求的跨步状态。"""
