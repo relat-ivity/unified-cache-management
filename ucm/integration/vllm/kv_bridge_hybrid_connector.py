@@ -430,19 +430,34 @@ class RotaryEmbedding3D:
 
     def shift(self, key, delta_positions):
         """按 token 位置差旋转 K，key 形状为 [..., heads, dim]。"""
-        if self.head_dim > key.shape[-1]:
-            raise ValueError("rotary dimension exceeds key head dimension")
         if delta_positions.dtype not in (torch.int32, torch.int64):
             raise TypeError("RoPE relative positions must be integer tensors")
         delta_positions = delta_positions.to(device=key.device, dtype=torch.long)
+        return self.apply_phase(key, *self._get_cos_sin(delta_positions))
+
+    def constant_phase(self, shift, device):
+        """Use the signed host offset for all tokens and layers in a KVB span."""
+        if self.cos_sin_cached.device != device:
+            self.device = device
+            self.cos_sin_cached = self.cos_sin_cached.to(device)
+        index = abs(shift)
+        if index >= len(self.cos_sin_cached):
+            self._build_cache(index + 1)
+        cos, sin = self.cos_sin_cached[index].float().chunk(2, dim=-1)
+        return cos, -sin if shift < 0 else sin
+
+    def apply_phase(self, key, cos, sin):
+        if self.head_dim > key.shape[-1]:
+            raise ValueError("rotary dimension exceeds key head dimension")
         orig_dtype = key.dtype
         key_f32 = key[..., : self.head_dim].float()
-        cos, sin = self._get_cos_sin(delta_positions)
         cos, sin = cos.float(), sin.float()
         x1, x2 = key_f32.chunk(2, dim=-1)
         o1 = x1 * cos - x2 * sin
         o2 = x1 * sin + x2 * cos
         output = torch.cat((o1, o2), dim=-1).to(orig_dtype)
+        if self.head_dim == key.shape[-1]:
+            return output
         # 仅修正 head 的旋转部分，其余维度保持原值。
         return torch.cat((output, key[..., self.head_dim :]), dim=-1)
 
@@ -1391,6 +1406,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         f"Cannot register KVB Mamba layer {name}: {exc}"
                     ) from exc
         self.kv_caches = normalized
+        self._kvb_layer_specs = spec_map
         layout = self.kv_cache_layout = LegacyKVBLayout(
             self._kv_cache_config, normalized
         )
@@ -2515,28 +2531,52 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             batch = pages[start : start + staging.load_num_blocks]
             started = time.perf_counter()
             ptrs, keys, request_keys = [], [], defaultdict(set)
-            for slot, (rid, gid, key, names, states, position) in enumerate(batch):
+            # Cuts arrive in position order with potentially interleaved GDN
+            # groups. Place each group's slots together within the same dump.
+            by_group = defaultdict(list)
+            for rid, gid, key, names, states, position in batch:
+                by_group[gid].append((rid, key, states, position))
+            first = 0
+            for gid, rows in by_group.items():
+                names = self._kv_cache_config.kv_cache_groups[gid].layer_names
+                stop = first + len(rows)
                 for col in staging.layout.group_columns[gid]:
-                    staging.buffers[col][slot].zero_()
-                if position % self.kvb_reuse_block_size == 0:
+                    staging.buffers[col][first:stop].zero_()
+                ptrs.extend(staging.extract_block_addrs(range(first, stop), gid))
+                endpoints = []
+                for slot, (rid, key, states, position) in enumerate(rows, first):
+                    request_keys[rid].add(key)
+                    keys.append(self._recompute_checkpoint_store_key(key))
+                    if position % self.kvb_reuse_block_size:
+                        continue
                     block, offset = divmod(position, self.block_size)
                     source = metadata.request_meta[rid].group_vllm_block_ids[gid][block]
-                for name in names:
-                    if states is None:
-                        for tensor in self.kv_caches[name][:2]:
-                            staging.tensor_view(tensor)[slot, :offset].copy_(tensor[source, :offset])
-                    elif isinstance(states[name], tuple):
-                        conv, state, g = self.kv_caches[name]
-                        snapshot, history = states[name]
-                        staging.tensor_view(state)[slot].copy_(snapshot)
-                        staging.tensor_view(conv)[slot].copy_(history)
-                        region = slice(offset - self.kvb_reuse_block_size, offset)
-                        staging.tensor_view(g)[slot, region].copy_(g[source, region])
+                    if states is None:  # FA tail
+                        for name in names:
+                            for tensor in self.kv_caches[name][:2]:
+                                staging.tensor_view(tensor)[slot, :offset].copy_(tensor[source, :offset])
                     else:
-                        staging.tensor_view(self.kv_caches[name][1])[slot].copy_(states[name])
-                ptrs.append(staging.extract_block_addrs([slot], gid)[0])
-                request_keys[rid].add(key)
-                keys.append(self._recompute_checkpoint_store_key(key))
+                        endpoints.append((slot, source, offset, states))
+                if rows[0][2] is not None:  # GDN cuts and logical endpoints
+                    for name in names:
+                        conv, state, g = self.kv_caches[name]
+                        dest = staging.tensor_view(state)[first:stop]
+                        snapshots = [
+                            s[0] if isinstance(s, tuple) else s
+                            for s in (states[name] for _, _, states, _ in rows)
+                        ]
+                        if len(snapshots) == 1:
+                            dest[0].copy_(snapshots[0])
+                        else:
+                            torch.stack(snapshots, out=dest)
+                        if not endpoints:
+                            continue
+                        conv_view, g_view = staging.tensor_view(conv), staging.tensor_view(g)
+                        for slot, source, offset, states in endpoints:
+                            conv_view[slot].copy_(states[name][1])
+                            region = slice(offset - self.kvb_reuse_block_size, offset)
+                            g_view[slot, region].copy_(g[source, region])
+                first = stop
             event = self._get_dump_event_handle()
             try:
                 task = self._rank_consistency.submit_dump(
@@ -2823,7 +2863,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             + len(getattr(request, "mamba_load_chunk_meta", ()))
         )
         cache_group = self._kv_cache_config.kv_cache_groups[group.group_id]
-        spec_map = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        spec_map = getattr(self, "_kvb_layer_specs", None)
+        if spec_map is None:
+            spec_map = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        phase = None
         for name in cache_group.layer_names:
             if name not in self.kv_caches:
                 continue  # 该层可能由流水线中的其他 worker 持有
@@ -2865,12 +2908,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 raise ValueError("KVB source range outside loaded K/V")
             # K 按目标减源的位置差旋转，V 保留原值。
             if chunk.shift:
-                delta_positions = torch.full(
-                    (length,), chunk.shift, dtype=torch.long, device=key.device
-                )
-                src_k = self.rotary_emb_3d.shift(src_k, delta_positions)
-            # 拥有独立副本，禁止提前按整块覆盖目标缓存；FA 在投影后合并。
-            src_k, src_v = src_k.clone(), src_v.clone()
+                if phase is None or phase[0].device != key.device:
+                    phase = self.rotary_emb_3d.constant_phase(chunk.shift, key.device)
+                src_k = self.rotary_emb_3d.apply_phase(src_k, *phase)
+            else:
+                src_k = src_k.clone()
+            # Rotated keys already own their storage. Values still alias staging.
+            src_v = src_v.clone()
             if is_next_step_fa_chunk:
                 future = self.kvb_next_step_fa_cache.setdefault(
                     (request_id, chunk.chunk_hash, start), {}
@@ -3185,7 +3229,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             and (limit := getattr(request, "cache_write_limit", None)) is not None
             and inputs["positions"][index] + len(context.kvb_gdn_masks[index]) > limit
         }
-        specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
+        specs = getattr(self, "_kvb_layer_specs", None)
+        if specs is None:
+            specs = layer_name_to_kv_cache_spec(self._kv_cache_config)
         fa_ids = {
             i
             for i, g in enumerate(self._kv_cache_config.kv_cache_groups)
