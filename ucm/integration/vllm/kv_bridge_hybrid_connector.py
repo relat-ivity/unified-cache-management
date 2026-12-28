@@ -293,9 +293,6 @@ def install_kvb_cache_write_policy():
 class RotaryEmbedding3D:
     """沿用原 KVB 的半维拆分 RoPE，对历史 K 做相对位置旋转。"""
 
-    # Bound each packed FP32 operand to 2 MiB, except for a single larger layer.
-    _BATCH_ELEMENTS = 512 * 1024
-
     @classmethod
     def from_config(cls, config, head_dim, max_position, device="cpu"):
         """读取实际文本 RoPE 参数；Qwen3.5 将参数保存在 rope_parameters。"""
@@ -463,24 +460,6 @@ class RotaryEmbedding3D:
             return output
         # 仅修正 head 的旋转部分，其余维度保持原值。
         return torch.cat((output, key[..., self.head_dim :]), dim=-1)
-
-    def shift_layers(self, keys, shift):
-        """Rotate equal-shaped layers together without mixing their token axes."""
-        first = keys[0]
-        phase = self.constant_phase(shift, first.device)
-        if len(keys) == 1:
-            return [self.apply_phase(first, *phase)]
-        if any(k.device != first.device or k.dtype != first.dtype or k.shape != first.shape for k in keys):
-            return [self.apply_phase(k, *self.constant_phase(shift, k.device)) for k in keys]
-        width = max(1, self._BATCH_ELEMENTS // first.numel())
-        rotated = []
-        for start in range(0, len(keys), width):
-            batch = keys[start : start + width]
-            if len(batch) == 1:
-                rotated.append(self.apply_phase(batch[0], *phase))
-            else:
-                rotated.extend(self.apply_phase(torch.stack(batch), *phase).unbind(0))
-        return rotated
 
 
 class SingleVllmConfig:
@@ -656,13 +635,6 @@ class KVCacheLayoutKVB:
             [b.data_ptr() for b in self.buffers], dtype=np.uint64
         )
         self.sizes = np.asarray(sizes, dtype=np.uint64)
-        # Registration fixes the component strides and backing addresses.
-        # Keep views of staging storage, never copies of the cached states.
-        self._views = {
-            tensor: self._make_tensor_view(tensor)
-            for components in kvcaches.values()
-            for tensor in components
-        }
 
     def extract_block_addrs(self, block_ids, group_id=None):
         """返回临时 block 各字节分段的地址，供存储加载使用。"""
@@ -675,10 +647,6 @@ class KVCacheLayoutKVB:
         return addrs
 
     def tensor_view(self, tensor):
-        view = self._views.get(tensor)
-        return view if view is not None else self._make_tensor_view(tensor)
-
-    def _make_tensor_view(self, tensor):
         """按活跃缓存分量的步长构造临时视图。"""
         stride = tensor.stride(0) * tensor.element_size()
         column = self.layout.column_indices.get((tensor.data_ptr(), stride))
@@ -2898,7 +2866,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         spec_map = getattr(self, "_kvb_layer_specs", None)
         if spec_map is None:
             spec_map = layer_name_to_kv_cache_spec(self._kv_cache_config)
-        fa_layers = []
+        phase = None
         for name in cache_group.layer_names:
             if name not in self.kv_caches:
                 continue  # 该层可能由流水线中的其他 worker 持有
@@ -2938,15 +2906,15 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             src_v = temp_v.reshape(-1, *value.shape[2:])[offset : offset + length]
             if src_k.shape[0] != length or src_v.shape[0] != length:
                 raise ValueError("KVB source range outside loaded K/V")
-            fa_layers.append((name, src_k, src_v))
-        if not fa_layers:
-            return
-        # K follows the signed source-to-target shift. All published K/V
-        # must own storage independent of the slots reused by the next dump.
-        keys = [k for _, k, _ in fa_layers]
-        keys = self.rotary_emb_3d.shift_layers(keys, chunk.shift) if chunk.shift else [k.clone() for k in keys]
-        for (name, _, value), src_k in zip(fa_layers, keys):
-            src_v = value.clone()
+            # K 按目标减源的位置差旋转，V 保留原值。
+            if chunk.shift:
+                if phase is None or phase[0].device != key.device:
+                    phase = self.rotary_emb_3d.constant_phase(chunk.shift, key.device)
+                src_k = self.rotary_emb_3d.apply_phase(src_k, *phase)
+            else:
+                src_k = src_k.clone()
+            # Rotated keys already own their storage. Values still alias staging.
+            src_v = src_v.clone()
             if is_next_step_fa_chunk:
                 future = self.kvb_next_step_fa_cache.setdefault(
                     (request_id, chunk.chunk_hash, start), {}
