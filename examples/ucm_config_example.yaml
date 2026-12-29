@@ -21,6 +21,10 @@ kvb_recompute_tokens: 64
 # Heads range from 0 to the full block in steps of 64. Unscored blocks
 # share their proportional budget evenly. At 25%, 512-token blocks average 128.
 kvb_adaptive_recompute_ratio: 0.25
+# Overlap KVB checkpoint and END data writes with decode. Disable independently
+# to compare against synchronous writes. Ordinary prefix I/O is unchanged.
+kvb_async_checkpoint_save: true
+kvb_async_end_save: true
 # GDN reuse only. Store g + log1p(-sigmoid_gate / key_head_dim) in the
 # existing FP32 sidecar. Set false for the original alpha-only baseline.
 # GDN pages and END snapshots are isolated between modes. FA keys stay shared.

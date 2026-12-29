@@ -169,6 +169,19 @@ class EndPrefix:
     key: bytes
 
 
+@dataclass
+class _KVBWrite:
+    """One in-flight dump owns [first, stop) in the registered staging pool."""
+    first: int
+    stop: int
+    requests: set[str]
+    keys: set[bytes]  # unscoped keys used to detect dependencies on every TP rank
+    task: object | None = None
+    event: int = 0
+    end: EndPrefix | None = None
+    attempt: bytes = b""
+
+
 def end_prefixes(tokens, block_size, end_ids, hasher, namespace):
     """Derive END keys from target tokens, independently of block availability."""
     parent = namespace
@@ -818,6 +831,7 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
 @dataclass
 class KVBWorkerMetadata(UCMWorkerMetadata):
     end_prefix_loads: dict[str, bool] = field(default_factory=dict)
+    end_writes_done: dict[bytes, bytes] = field(default_factory=dict)
     # Rank -> (rank-zero cut keys, local head count, upper tail of prefix log-D).
     prefix_d_shards: dict[int, tuple[tuple[bytes, ...], int, np.ndarray]] = field(default_factory=dict)
 
@@ -826,6 +840,7 @@ class KVBWorkerMetadata(UCMWorkerMetadata):
         for rid, loaded in getattr(other, "end_prefix_loads", {}).items():
             self.end_prefix_loads[rid] = self.end_prefix_loads.get(rid, True) and loaded
         self.prefix_d_shards.update(getattr(other, "prefix_d_shards", {}))
+        self.end_writes_done.update(getattr(other, "end_writes_done", {}))
         return self
 
 
@@ -1259,6 +1274,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         else:
             super().__init__(vllm_config, role, kv_cache_config)
         self.kvb_beta_correction = self.launch_config.get("kvb_beta_correction", True)
+        self.kvb_async_checkpoint_save = self.launch_config.get("kvb_async_checkpoint_save", True)
+        self.kvb_async_end_save = self.launch_config.get("kvb_async_end_save", True)
+        if not isinstance(self.kvb_async_checkpoint_save, bool) or not isinstance(self.kvb_async_end_save, bool):
+            raise ValueError("kvb_async_checkpoint_save and kvb_async_end_save must be booleans")
+        self._kvb_writes: list[_KVBWrite] = []
+        self._pending_end_saves: OrderedDict[bytes, bytes] = OrderedDict()
+        self._end_writes_done: dict[bytes, bytes] = {}
+        self._write_stats = {}
         if not isinstance(self.kvb_beta_correction, bool):
             raise ValueError("kvb_beta_correction must be a boolean")
         self.kvb_state_format = KVB_BETA_CACHE_FORMAT if self.kvb_beta_correction else KVB_CACHE_FORMAT
@@ -1512,7 +1535,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             # cannot hide an older committed snapshot in the same prompt.
             point = next(
                 (candidate for candidate in candidates
-                 if self.store.lookup([candidate.key])[0]),
+                 if candidate.key in getattr(self, "_pending_end_saves", {})
+                 or self.store.lookup([candidate.key])[0]),
                 None,
             )
         except Exception as exc:  # noqa: BLE001 - store backends raise different errors
@@ -1889,6 +1913,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
     def update_connector_output(self, connector_output):
         super().update_connector_output(connector_output)
         worker = getattr(connector_output, "kv_connector_worker_meta", None)
+        for key, attempt in getattr(worker, "end_writes_done", {}).items():
+            if self._pending_end_saves.get(key) == attempt:
+                self._pending_end_saves.pop(key)
         shards = getattr(worker, "prefix_d_shards", None)
         if shards and self._head_ratio:
             self._record_prefix_d(shards)
@@ -1940,6 +1967,16 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if self._end_prefix_dispatch:
             metadata.request_meta.update(self._end_prefix_dispatch)
             self._end_prefix_dispatch.clear()
+        if self.kvb_async_end_save:
+            # A pending key is only a candidate for the existing two-phase
+            # END load. Only a validated commit can actually advance prefill.
+            for dispatch in metadata.request_meta.values():
+                if dispatch.end_prefix_save is not None:
+                    key = dispatch.end_prefix_save.key
+                    self._pending_end_saves[key] = dispatch.end_prefix_attempt
+                    self._pending_end_saves.move_to_end(key)
+                    if len(self._pending_end_saves) > MAX_CLUSTER_NUM:
+                        self._pending_end_saves.popitem(last=False)
         return metadata
 
     @staticmethod
@@ -2253,6 +2290,92 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 result[cut] = tuple(keys)
         return result
 
+    def _finish_kvb_write(self, write, *, publish=True):
+        """Consume the task before releasing its event or reusing any of its slots."""
+        success = False
+        try:
+            if write.task is not None:
+                if write.end is None:
+                    self._rank_consistency.wait_dump(write.task)
+                else:
+                    self.store.wait(write.task)
+                success = True
+        except Exception as exc:
+            logger.warning("KVB async dump failed for %s: %s", write.requests, exc)
+        finally:
+            if write.event:
+                self.device.destroy_event_handle(write.event)
+        if write.end is None:
+            self._rank_consistency.finish_dump(write.requests)
+            return
+        if not publish:
+            return  # shutdown cannot assume other TP ranks are still alive
+        agreed = self._get_tp_agreed_reuse_flags([success])[0]
+        if self.tp_rank % self.tp_size:
+            return
+        self._end_writes_done[write.end.key] = write.attempt
+        if agreed:
+            # The commit record was staged before the data event. It must
+            # remain invisible to readers until all ranks completed the data.
+            try:
+                ptrs = self.kv_cache_layout_kvb.extract_block_addrs([write.stop - 1])
+                task = self.store.dump_data([write.end.key], [0], ptrs, 0)
+                self.store.wait(task)
+            except Exception as exc:
+                logger.warning("KVB END commit failed for %s: %s", write.requests, exc)
+
+    def _progress_kvb_writes(
+        self, *, poll=False, requests=(), keys=(), slots=None, readers=(), checkpoints_only=False
+    ):
+        """Poll at step boundaries or fence only conflicting reads/writes."""
+        pending = getattr(self, "_kvb_writes", None)
+        if not pending:
+            return
+        ready = []
+        for write in pending:
+            required = (
+                ((not checkpoints_only or write.end is None) and not write.requests.isdisjoint(requests))
+                or not write.keys.isdisjoint(keys)
+                or (slots is not None and write.first < slots[1] and slots[0] < write.stop)
+            )
+            if poll and not required:
+                try:
+                    required = write.task is None or self.store.check(write.task)
+                except Exception as exc:
+                    logger.warning("KVB dump check failed, waiting for completion: %s", exc)
+                    required = True
+            ready.append(required)
+        if poll and self.tp_size > 1:
+            # Every rank must retire the same slots and enter END collectives
+            # in identical order, even if one rank's submission failed.
+            ready = self._get_tp_agreed_reuse_flags(ready)
+        for write, done in zip(tuple(pending), ready):
+            if not done:
+                continue
+            started = time.perf_counter()
+            self._finish_kvb_write(write)
+            pending.remove(write)
+            elapsed = (time.perf_counter() - started) * 1000
+            if not poll and self.tp_rank % self.tp_size == 0:
+                for rid in readers:
+                    self._write_stats.setdefault(rid, [0, 0.0])[1] += elapsed
+
+    def _reserve_kvb_write(self, count, requests, keys):
+        """Prefer high slots, leaving the low end available for concurrent reads."""
+        limit = self.kv_cache_layout_kvb.load_num_blocks
+        if not 0 < count <= limit:
+            raise ValueError("KVB write exceeds staging capacity")
+        self._progress_kvb_writes(keys=keys, readers=requests)
+        stop = limit
+        for write in sorted(self._kvb_writes, key=lambda w: -w.first):
+            if stop - write.stop >= count:
+                break
+            stop = write.first
+        if stop < count:
+            stop = limit
+            self._progress_kvb_writes(slots=(stop - count, stop), readers=requests)
+        return _KVBWrite(stop - count, stop, requests, keys)
+
     def _end_prefix_io(self, keys, *, write):
         staging = self.kv_cache_layout_kvb
         pointers = staging.extract_block_addrs(range(len(keys)))
@@ -2263,7 +2386,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             task = self.store.load_data(keys, [0] * len(keys), pointers)
         self.store.wait(task)
 
-    def _transfer_end_prefix_pages(self, request, point, attempt, states=None):
+    def _end_page_count(self, point):
+        count = 0
+        for group in self._kv_cache_config.kv_cache_groups:
+            size = block_size_from_kv_cache_spec(group.kv_cache_spec)
+            count += (point.tokens - 1) // size + 1 if _is_full_attention_group(group.kv_cache_spec) else 1
+        return count
+
+    def _transfer_end_prefix_pages(self, request, point, attempt, states=None, *, pending=None):
         """Use the registered page layout and copy only live components."""
         write = states is not None
         staging = self.kv_cache_layout_kvb
@@ -2284,12 +2414,17 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for start in range(0, len(pages), staging.load_num_blocks):
             batch = pages[start : start + staging.load_num_blocks]
             keys = [page[0] for page in batch]
+            base = pending.first if pending is not None else 0
+            if pending is not None and len(pages) + 1 != pending.stop - pending.first:
+                raise ValueError("Invalid END staging reservation")
             if write:
+                # Clear rank zero's commit slot in the same launch as data.
+                stop = pending.stop if pending is not None and self.tp_rank % self.tp_size == 0 else base + len(batch)
                 for buffer in staging.buffers:
-                    buffer[:len(batch)].zero_()
+                    buffer[base:stop].zero_()
             else:
                 self._end_prefix_io(keys, write=False)
-            for index, (_, names, is_fa, slot, length) in enumerate(batch):
+            for index, (_, names, is_fa, slot, length) in enumerate(batch, base):
                 for name in names:
                     for component, tensor in enumerate(self.kv_caches[name][:2]):
                         view = staging.tensor_view(tensor)[index]
@@ -2302,13 +2437,29 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                             view.copy_(live)
                         else:
                             live.copy_(view)
+            if pending is not None:
+                if self.tp_rank % self.tp_size == 0:
+                    self._stage_end_commit(point, attempt, pending.stop - 1, cleared=True)
+                ptrs = staging.extract_block_addrs(range(base, base + len(batch)))
+                pending.event = self._get_dump_event_handle()
+                pending.task = self.store.dump_data(keys, [0] * len(keys), ptrs, pending.event)
+                return len(pages) * self.block_data_size
             if write:
                 self._end_prefix_io(keys, write=True)
         self.device.synchronize()
         return len(pages) * self.block_data_size
 
+    def _stage_end_commit(self, point, attempt, slot, *, cleared=False):
+        data = END_PREFIX_COMMIT.pack(END_PREFIX_FORMAT, point.tokens, attempt)
+        buffers = self.kv_cache_layout_kvb.buffers
+        if not cleared:
+            for buffer in buffers:
+                buffer[slot].zero_()
+        buffers[0][slot, :len(data)].copy_(torch.tensor(list(data), dtype=torch.uint8), non_blocking=True)
+
     def _load_end_prefix(self, rid, request):
         point = request.end_prefix_load
+        self._progress_kvb_writes(keys={point.key}, slots=(0, self._end_page_count(point)), readers={rid})
         record = torch.zeros(END_PREFIX_COMMIT.size, dtype=torch.uint8)
         try:
             if self.tp_rank % self.tp_size == 0:
@@ -2410,6 +2561,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if not keys:
             return
 
+        # finish_dump is request-scoped, including earlier checkpoint batches.
+        self._progress_kvb_writes(requests=keys_by_request, readers=keys_by_request, checkpoints_only=True)
         event = 0
         layout = self.kv_cache_layout
         start = time.perf_counter()
@@ -2527,72 +2680,103 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
         ready = self._get_tp_agreed_reuse_flags([page_ready(*page) for page in pages])
         pages = [page for page, accepted in zip(pages, ready) if accepted]
-        for start in range(0, len(pages), staging.load_num_blocks):
-            batch = pages[start : start + staging.load_num_blocks]
-            started = time.perf_counter()
-            ptrs, keys, request_keys = [], [], defaultdict(set)
-            # Cuts arrive in position order with potentially interleaved GDN
-            # groups. Place each group's slots together within the same dump.
-            by_group = defaultdict(list)
-            for rid, gid, key, names, states, position in batch:
-                by_group[gid].append((rid, key, states, position))
-            first = 0
-            for gid, rows in by_group.items():
-                names = self._kv_cache_config.kv_cache_groups[gid].layer_names
-                stop = first + len(rows)
-                for col in staging.layout.group_columns[gid]:
-                    staging.buffers[col][first:stop].zero_()
-                ptrs.extend(staging.extract_block_addrs(range(first, stop), gid))
-                endpoints = []
-                for slot, (rid, key, states, position) in enumerate(rows, first):
-                    request_keys[rid].add(key)
-                    keys.append(self._recompute_checkpoint_store_key(key))
-                    if position % self.kvb_reuse_block_size:
-                        continue
-                    block, offset = divmod(position, self.block_size)
-                    source = metadata.request_meta[rid].group_vllm_block_ids[gid][block]
-                    if states is None:  # FA tail
-                        for name in names:
-                            for tensor in self.kv_caches[name][:2]:
-                                staging.tensor_view(tensor)[slot, :offset].copy_(tensor[source, :offset])
-                    else:
-                        endpoints.append((slot, source, offset, states))
-                if rows[0][2] is not None:  # GDN cuts and logical endpoints
+        # Scheduler-visible FA tails must be complete before publication.
+        # Save them first so they don't force a wait on unrelated GDN cuts.
+        if getattr(self, "kvb_async_checkpoint_save", False):
+            batches = [
+                ([p for p in pages if p[4] is None], False),
+                ([p for p in pages if p[4] is not None], True),
+            ]
+        else:
+            batches = [(pages, False)]
+        for group, use_async in batches:
+            for start in range(0, len(group), staging.load_num_blocks):
+                self._dump_checkpoint_batch(metadata, group[start : start + staging.load_num_blocks], use_async)
+
+    def _dump_checkpoint_batch(self, metadata, batch, use_async):
+        staging = self.kv_cache_layout_kvb
+        started = time.perf_counter()
+        ptrs, keys, request_keys = [], [], defaultdict(set)
+        owners = {row[0] for row in batch}
+        self._progress_kvb_writes(requests=owners, readers=owners, checkpoints_only=True)
+        pending = None
+        if use_async:
+            pending = self._reserve_kvb_write(len(batch), owners, {row[2] for row in batch})
+        else:
+            self._progress_kvb_writes(slots=(0, len(batch)), readers=owners)
+        # Cuts arrive in position order with potentially interleaved GDN
+        # groups. Place each group's slots together within the same dump.
+        by_group = defaultdict(list)
+        for rid, gid, key, names, states, position in batch:
+            by_group[gid].append((rid, key, states, position))
+        first = pending.first if pending is not None else 0
+        for gid, rows in by_group.items():
+            names = self._kv_cache_config.kv_cache_groups[gid].layer_names
+            stop = first + len(rows)
+            for col in staging.layout.group_columns[gid]:
+                staging.buffers[col][first:stop].zero_()
+            ptrs.extend(staging.extract_block_addrs(range(first, stop), gid))
+            endpoints = []
+            for slot, (rid, key, states, position) in enumerate(rows, first):
+                request_keys[rid].add(key)
+                keys.append(self._recompute_checkpoint_store_key(key))
+                if position % self.kvb_reuse_block_size:
+                    continue
+                block, offset = divmod(position, self.block_size)
+                source = metadata.request_meta[rid].group_vllm_block_ids[gid][block]
+                if states is None:  # FA tail
                     for name in names:
-                        conv, state, g = self.kv_caches[name]
-                        dest = staging.tensor_view(state)[first:stop]
-                        snapshots = [
-                            s[0] if isinstance(s, tuple) else s
-                            for s in (states[name] for _, _, states, _ in rows)
-                        ]
-                        if len(snapshots) == 1:
-                            dest[0].copy_(snapshots[0])
-                        else:
-                            torch.stack(snapshots, out=dest)
-                        if not endpoints:
-                            continue
-                        conv_view, g_view = staging.tensor_view(conv), staging.tensor_view(g)
-                        for slot, source, offset, states in endpoints:
-                            conv_view[slot].copy_(states[name][1])
-                            region = slice(offset - self.kvb_reuse_block_size, offset)
-                            g_view[slot, region].copy_(g[source, region])
-                first = stop
+                        for tensor in self.kv_caches[name][:2]:
+                            staging.tensor_view(tensor)[slot, :offset].copy_(tensor[source, :offset])
+                else:
+                    endpoints.append((slot, source, offset, states))
+            if rows[0][2] is not None:  # GDN cuts and logical endpoints
+                for name in names:
+                    conv, state, g = self.kv_caches[name]
+                    dest = staging.tensor_view(state)[first:stop]
+                    snapshots = [
+                        s[0] if isinstance(s, tuple) else s
+                        for s in (states[name] for _, _, states, _ in rows)
+                    ]
+                    if len(snapshots) == 1:
+                        dest[0].copy_(snapshots[0])
+                    else:
+                        torch.stack(snapshots, out=dest)
+                    if not endpoints:
+                        continue
+                    conv_view, g_view = staging.tensor_view(conv), staging.tensor_view(g)
+                    for slot, source, offset, states in endpoints:
+                        conv_view[slot].copy_(states[name][1])
+                        region = slice(offset - self.kvb_reuse_block_size, offset)
+                        g_view[slot, region].copy_(g[source, region])
+            first = stop
+        event = 0
+        try:
             event = self._get_dump_event_handle()
-            try:
-                task = self._rank_consistency.submit_dump(
-                    self.store, request_keys, keys, [0] * len(keys), np.asarray(ptrs), event,
-                )
+            task = self._rank_consistency.submit_dump(
+                self.store, request_keys, keys, [0] * len(keys), np.asarray(ptrs), event,
+            )
+            if pending is not None:
+                pending.task = task
+            else:
                 self._rank_consistency.wait_dump(task)
-            except Exception as exc:  # noqa: BLE001 - a missing sidecar uses a block checkpoint
-                logger.warning("KVB recompute checkpoint dump failed: %s", exc)
-            finally:
+        except Exception as exc:  # noqa: BLE001 - a missing sidecar uses a block checkpoint
+            logger.warning("KVB recompute checkpoint dump failed: %s", exc)
+        finally:
+            if pending is not None:
+                pending.event = event
+                self._kvb_writes.append(pending)
+                if self.tp_rank % self.tp_size == 0 and pending.task is not None:
+                    for rid, saved in request_keys.items():
+                        self._write_stats.setdefault(rid, [0, 0.0])[0] += len(saved)
+            else:
                 if event:
                     self.device.destroy_event_handle(event)
                 self._rank_consistency.finish_dump(set(request_keys))
-            logger.debug(
-                "KVB RECOMPUTE checkpoint save pages=%d elapsed_ms=%.2f",
-                len(batch), (time.perf_counter() - started) * 1000,
-            )
+        logger.debug(
+            "KVB RECOMPUTE checkpoint save pages=%d elapsed_ms=%.2f",
+            len(batch), (time.perf_counter() - started) * 1000,
+        )
 
     def wait_for_save(self):
         if not self._connector_metadata:
@@ -2610,10 +2794,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             point = getattr(request, "end_prefix_save", None)
             if point is None:
                 continue
+            attempt = request.end_prefix_attempt
+            use_async = getattr(self, "kvb_async_end_save", False)
             states = captured.get(rid, {})
             failed = self._connector_worker_meta.load_failed_reqs
             ready = states.keys() == state_layers and rid not in failed
             if not self._get_tp_agreed_reuse_flags([ready])[0]:
+                if use_async and self.tp_rank % self.tp_size == 0:
+                    self._end_writes_done[point.key] = attempt
                 logger.debug(
                     "KVB END save skipped request=%s tokens=%d reason=tp_state_not_ready "
                     "tp_rank=%d local_ready=%s missing_layers=%s prefix_load_failed=%s",
@@ -2621,7 +2809,24 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     sorted(state_layers - states.keys()), rid in failed,
                 )
                 continue
-            attempt = request.end_prefix_attempt
+            count = self._end_page_count(point)
+            if use_async and count + 1 <= self.kv_cache_layout_kvb.load_num_blocks:
+                pending = self._reserve_kvb_write(count + 1, {rid}, {point.key})
+                pending.end, pending.attempt = point, attempt
+                try:
+                    self._transfer_end_prefix_pages(request, point, attempt, states, pending=pending)
+                except Exception as exc:
+                    logger.warning("KVB END submission failed request=%s error=%s", rid, exc)
+                # Even a failed submission participates in the same later TP
+                # decision with a null task. No rank publishes unilaterally.
+                self._kvb_writes.append(pending)
+                if self.tp_rank % self.tp_size == 0 and pending.task is not None:
+                    self._write_stats.setdefault(rid, [0, 0.0])[0] += count
+                continue
+            # Oversized snapshots stream through the original synchronous path.
+            self._progress_kvb_writes(keys={point.key}, slots=(0, count), readers={rid})
+            if use_async and self.tp_rank % self.tp_size == 0:
+                self._end_writes_done[point.key] = attempt
             try:
                 size = self._transfer_end_prefix_pages(request, point, attempt, states)
                 ready = True
@@ -2637,11 +2842,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             if self.tp_rank % self.tp_size:
                 continue
             try:
-                data = END_PREFIX_COMMIT.pack(END_PREFIX_FORMAT, point.tokens, attempt)
-                for buffer in self.kv_cache_layout_kvb.buffers:
-                    buffer[0].zero_()
-                commit = self.kv_cache_layout_kvb.buffers[0][0, :len(data)]
-                commit.copy_(torch.tensor(list(data), dtype=torch.uint8))
+                self._stage_end_commit(point, attempt, 0)
                 self._end_prefix_io([point.key], write=True)
                 logger.debug("KVB END saved request=%s tokens=%d bytes_per_rank=%d key=%s",
                             rid, point.tokens, size, point.key.hex())
@@ -2654,6 +2855,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # 同一个 dispatch 只处理一次，避免重复加载及重置临时状态。
         if metadata is self._kvb_processed_metadata:
             return
+        self._progress_kvb_writes(poll=True)
         self._load_prefix(metadata)
         for rid, request in metadata.request_meta.items():
             if getattr(request, "end_prefix_load", None) is not None:
@@ -2747,6 +2949,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 forward_context, metadata, {(j[0], j[1]) for rows in consumers.values() for j in rows}
             )
             return
+        if getattr(self, "_kvb_writes", None):
+            needed = {key for job in jobs for key in job[4].block_ids}
+            needed.update(row[3] for row in cut_jobs)
+            self._progress_kvb_writes(
+                keys=needed, slots=(0, count + len(cut_jobs)), readers={job[0] for job in jobs},
+            )
         self.device.synchronize()
         pending, failed = [], set()
         for job in jobs:
@@ -3550,12 +3758,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     self._reuse_totals[rid] = (fa, gdn)
                 continue
             self._reuse_totals.pop(rid, None)
+            pages, wait_ms = getattr(self, "_write_stats", {}).pop(rid, (0, 0.0))
             logger.info(
                 "KVB REUSE request=%s end_tokens=%d matched_tokens=%d planned_recompute=%d (%.1f%%) "
-                "fa_reused_tokens=%d gdn_reused_tokens=%d",
+                "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f",
                 rid, plan.end_tokens, plan.matched_tokens, plan.planned_tokens,
                 100 * plan.planned_tokens / plan.matched_tokens if plan.matched_tokens else 0,
-                fa, gdn,
+                fa, gdn, pages, wait_ms,
             )
 
     def clear_connector_metadata(self):
@@ -3592,7 +3801,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
 
     def get_finished(self, finished_req_ids):
         """删除已结束请求的跨步状态，再收集父类传输完成信息。"""
+        self._progress_kvb_writes(requests=finished_req_ids)
         for rid in finished_req_ids:
+            self._write_stats.pop(rid, None)
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
             self._reuse_totals.pop(rid, None)
         sending, receiving = super().get_finished(finished_req_ids)
@@ -3604,12 +3815,26 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         meta = super().build_connector_worker_meta()
         results = self._end_prefix_results
         shards = getattr(self, "_ready_prefix_d", {})
-        if meta is None and not results and not shards:
+        done = getattr(self, "_end_writes_done", {})
+        if meta is None and not results and not shards and not done:
             return None
         self._end_prefix_results = {}
         self._ready_prefix_d = {}
+        self._end_writes_done = {}
         base_fields = vars(meta) if meta is not None else {"is_mla": self.is_mla}
-        return KVBWorkerMetadata(**base_fields, end_prefix_loads=results, prefix_d_shards=shards)
+        return KVBWorkerMetadata(
+            **base_fields, end_prefix_loads=results, prefix_d_shards=shards, end_writes_done=done
+        )
+
+    def shutdown(self):
+        # Do not enter TP collectives during teardown. Uncommitted data pages
+        # are unreachable because the keys include the unique attempt.
+        for write in self._kvb_writes:
+            self._finish_kvb_write(write, publish=False)
+        self._kvb_writes.clear()
+        parent = getattr(super(), "shutdown", None)
+        if parent is not None:
+            parent()
 
     def handle_preemptions(self, kv_connector_metadata):
         """处理父类待保存任务，并删除被抢占请求的跨步状态。"""
@@ -3619,6 +3844,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             if isinstance(kv_connector_metadata, set)
             else getattr(kv_connector_metadata, "preempted_req_ids", ())
         )
+        self._progress_kvb_writes(requests=request_ids or ())
         for rid in request_ids or ():
+            self._write_stats.pop(rid, None)
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
             self._reuse_totals.pop(rid, None)
