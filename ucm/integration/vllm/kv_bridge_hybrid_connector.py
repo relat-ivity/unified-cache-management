@@ -182,6 +182,90 @@ class _KVBWrite:
     attempt: bytes = b""
 
 
+class _KVBStageTiming:
+    """One prefill dispatch. Share event boundaries and never wait for a timestamp."""
+
+    STAGES = ("load", "denoise", "rope", "gdn_pack", "gdn_core", "fa_pack", "save")
+    MAX_POOL = 1024
+
+    def __init__(self, device, requests, totals, pool):
+        self.device = device
+        self.requests = frozenset(requests)
+        self.batch = self.requests
+        self.totals = totals
+        self.pool = pool
+        self.events = []
+        self.spans = []
+        self.stage = None
+        self.owners = ()
+        self.failed = False
+
+    def add(self, stage, owners, ms):
+        # A fused operation is observed by every participating request. Never
+        # divide by batch size or charge it to a request outside that batch.
+        for rid in owners:
+            if rid in self.requests:
+                row = self.totals.setdefault(rid, {})
+                row[stage] = row.get(stage, 0.0) + ms
+                if len(owners) > 1:
+                    row["shared"] = True
+
+    def begin(self, stage, rid=None):
+        self.switch(stage, self.batch if rid is None else (rid,))
+
+    def switch(self, stage=None, owners=None):
+        """Close the previous interval, optionally starting another at the same event."""
+        if self.stage is None and stage is None:
+            return
+        if not self.failed:
+            try:
+                if self.pool:
+                    event = self.pool.pop()
+                    event.record()
+                else:
+                    event = self.device.record_timing_event()
+                self.events.append(event)
+            except Exception:
+                # Profiling is optional. Do not fall back to a blocking clock.
+                self.failed = True
+        if self.stage is not None:
+            self.spans.append((self.stage, self.owners, len(self.events) - 1))
+        self.stage = stage
+        if owners is not None:
+            self.owners = owners
+
+    def collect(self):
+        # Called only after the connector's existing cleanup barrier. Do not
+        # record a new event here, even if a forward exited unexpectedly.
+        if self.stage is not None:
+            self.add(self.stage, self.owners, float("nan"))
+        ready = []
+        for event in self.events:
+            try:
+                ready.append(bool(event.query()))
+            except Exception:
+                ready.append(False)
+        for stage, owners, end in self.spans:
+            ms = float("nan")
+            if not self.failed and ready[end - 1] and ready[end]:
+                try:
+                    ms = self.device.elapsed_time_ms(self.events[end - 1], self.events[end])
+                except Exception:
+                    pass
+            self.add(stage, owners, ms)
+        for event, done in zip(self.events, ready):
+            if done and len(self.pool) < self.MAX_POOL:
+                self.pool.append(event)
+        self.events.clear()
+        self.spans.clear()
+        self.stage = None
+
+    @classmethod
+    def summary(cls, row):
+        fields = " ".join(f"{stage}_ms={row.get(stage, 0.0):.2f}" for stage in cls.STAGES)
+        return f" {fields} shared_batch={int(row.get('shared', False))}"
+
+
 def end_prefixes(tokens, block_size, end_ids, hasher, namespace):
     """Derive END keys from target tokens, independently of block availability."""
     parent = namespace
@@ -816,6 +900,7 @@ class KVBRequestDispatchMeta(HLARequestDispatchMeta):
     reset_kvb_state: bool = False
     cache_write_limit: int | None = None
     private_prefill: bool = False
+    timing_prefill: bool = False
     end_prefix_save: EndPrefix | None = None
     end_prefix_load: EndPrefix | None = None
     end_prefix_resumed: bool = False
@@ -1278,6 +1363,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_async_end_save = self.launch_config.get("kvb_async_end_save", True)
         if not isinstance(self.kvb_async_checkpoint_save, bool) or not isinstance(self.kvb_async_end_save, bool):
             raise ValueError("kvb_async_checkpoint_save and kvb_async_end_save must be booleans")
+        self.kvb_stage_timing = self.launch_config.get("kvb_stage_timing", True)
+        if not isinstance(self.kvb_stage_timing, bool):
+            raise ValueError("kvb_stage_timing must be a boolean")
+        self._step_timing = None
+        self._stage_totals = {}
+        self._timing_pool = []
         self._kvb_writes: list[_KVBWrite] = []
         self._pending_end_saves: OrderedDict[bytes, bytes] = OrderedDict()
         self._end_writes_done: dict[bytes, bytes] = {}
@@ -2203,6 +2294,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             group_vllm_block_ids=[list(ids) for ids in req_meta.group_vllm_block_ids],
             fa_lookahead_chunk_meta=future_fa,
             reset_kvb_state=incoming_block_ids_are_full,
+            timing_prefill=step_start < step_end and bool(self.chunk_end_token_ids),
             cache_write_limit=req_meta.cache_write_limit,
             private_prefill=(
                 req_meta.cache_write_limit is not None
@@ -2533,6 +2625,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             blocks_loaded += len(groups)
             bytes_loaded += sum(layout.direct_group_bytes[gid] for gid in groups)
         duration_ms = (time.perf_counter() - start) * 1000
+        timing = getattr(self, "_step_timing", None)
+        if timing is not None:
+            timing.add("load", [rid for rid, _ in requests], duration_ms)
         ucmmetrics.update_stats(
             {
                 "load_requests_num": requests_loaded,
@@ -2782,9 +2877,20 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if not self._connector_metadata:
             return
         metadata = self._get_connector_metadata()
+        timing = getattr(self, "_step_timing", None)
+        if timing is not None:
+            save_started = time.perf_counter()
         self._save_prefix(metadata)
         context = self._kvb_fa_context
         self._save_recompute_checkpoints(metadata, context)
+        if timing is not None:
+            elapsed = (time.perf_counter() - save_started) * 1000
+            owners = [
+                rid for rid, req in metadata.request_meta.items()
+                if req.dump_block_ids[0] or getattr(req, "recompute_checkpoints", None)
+                or getattr(req, "tail_pages", None) or getattr(req, "prefix_d_targets", None)
+            ]
+            timing.add("save", owners, elapsed)
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
             name for group in self._kv_cache_config.kv_cache_groups
@@ -2794,6 +2900,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             point = getattr(request, "end_prefix_save", None)
             if point is None:
                 continue
+            if timing is not None:
+                end_started = time.perf_counter()
             attempt = request.end_prefix_attempt
             use_async = getattr(self, "kvb_async_end_save", False)
             states = captured.get(rid, {})
@@ -2808,6 +2916,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     rid, point.tokens, self.tp_rank, ready,
                     sorted(state_layers - states.keys()), rid in failed,
                 )
+                if timing is not None:
+                    timing.add("save", (rid,), (time.perf_counter() - end_started) * 1000)
                 continue
             count = self._end_page_count(point)
             if use_async and count + 1 <= self.kv_cache_layout_kvb.load_num_blocks:
@@ -2822,6 +2932,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 self._kvb_writes.append(pending)
                 if self.tp_rank % self.tp_size == 0 and pending.task is not None:
                     self._write_stats.setdefault(rid, [0, 0.0])[0] += count
+                if timing is not None:
+                    timing.add("save", (rid,), (time.perf_counter() - end_started) * 1000)
                 continue
             # Oversized snapshots stream through the original synchronous path.
             self._progress_kvb_writes(keys={point.key}, slots=(0, count), readers={rid})
@@ -2838,6 +2950,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     "KVB END save skipped request=%s tokens=%d reason=tp_data_write_failed tp_rank=%d",
                     rid, point.tokens, self.tp_rank,
                 )
+                if timing is not None:
+                    timing.add("save", (rid,), (time.perf_counter() - end_started) * 1000)
                 continue
             if self.tp_rank % self.tp_size:
                 continue
@@ -2848,6 +2962,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                             rid, point.tokens, size, point.key.hex())
             except Exception as exc:  # noqa: BLE001 - failed commits must not interrupt inference
                 logger.warning("KVB END commit save failed request=%s error=%s", rid, exc)
+            if timing is not None:
+                timing.add("save", (rid,), (time.perf_counter() - end_started) * 1000)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """加载前缀及 chunk，等待所有已提交任务，再校验并发布复用信息。"""
@@ -2855,11 +2971,33 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # 同一个 dispatch 只处理一次，避免重复加载及重置临时状态。
         if metadata is self._kvb_processed_metadata:
             return
+        timing = None
+        if self.tp_rank % self.tp_size == 0 and getattr(self, "kvb_stage_timing", False):
+            for rid in getattr(metadata, "preempted_req_ids", ()):
+                self._stage_totals.pop(rid, None)
+            owners = tuple(
+                rid for rid, req in metadata.request_meta.items()
+                if getattr(req, "timing_prefill", False) or getattr(req, "end_prefix_load", None) is not None
+            )
+            if owners:
+                timing = _KVBStageTiming(self.device, owners, self._stage_totals, self._timing_pool)
+                # A dense GDN or packed FA launch may also include decode rows.
+                # Mark it shared without accumulating timing for decode requests.
+                inputs = getattr(forward_context, "kvb_gdn_inputs", None)
+                if inputs:
+                    timing.batch = tuple(inputs["request_ids"])
+        self._step_timing = timing
+        if forward_context is not None:
+            forward_context.kvb_stage_timing = timing
         self._progress_kvb_writes(poll=True)
         self._load_prefix(metadata)
         for rid, request in metadata.request_meta.items():
             if getattr(request, "end_prefix_load", None) is not None:
+                if timing is not None:
+                    end_started = time.perf_counter()
                 self._end_prefix_results[rid] = self._load_end_prefix(rid, request)
+                if timing is not None:
+                    timing.add("load", (rid,), (time.perf_counter() - end_started) * 1000)
         self._kvb_processed_metadata = metadata
         # Keep the host counters even when the forward context exits before
         # deferred connector cleanup. No device tensors are retained here.
@@ -2949,6 +3087,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 forward_context, metadata, {(j[0], j[1]) for rows in consumers.values() for j in rows}
             )
             return
+        if timing is not None:
+            load_started = time.perf_counter()
         if getattr(self, "_kvb_writes", None):
             needed = {key for job in jobs for key in job[4].block_ids}
             needed.update(row[3] for row in cut_jobs)
@@ -3005,6 +3145,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 )
         if cut_pending:
             self._recompute_loads = self._finish_recompute_loads(cut_task, cut_pending, cut_keys, cut_ptrs)
+        if timing is not None:
+            timing.add("load", {job[0] for job in jobs}, (time.perf_counter() - load_started) * 1000)
         if cut_started is not None:
             logger.debug(
                 "KVB RECOMPUTE checkpoint load requested_pages=%d loaded_pages=%d elapsed_ms=%.2f",
@@ -3017,6 +3159,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for job in completed:
             if (job[0], job[1]) in failed:
                 continue
+            if timing is not None:
+                spec = self._kv_cache_config.kv_cache_groups[job[4].group_id].kv_cache_spec
+                timing.begin("rope" if _is_full_attention_group(spec) else "denoise", job[0])
             try:
                 self._copy_temp_to_kvcaches(job, forward_context)
             except (ValueError, TypeError, RuntimeError, MemoryError) as exc:
@@ -3024,6 +3169,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 logger.warning(
                     "KVB postprocess failed for %s chunk %s: %s", job[0], job[1], exc
                 )
+            finally:
+                if timing is not None:
+                    timing.switch()
         self._prepare_reuse_masks_and_metadata(forward_context, metadata, failed)
 
     def _submit_optional_recompute_load(self, scoped_keys, pointers):
@@ -3759,9 +3907,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 continue
             self._reuse_totals.pop(rid, None)
             pages, wait_ms = getattr(self, "_write_stats", {}).pop(rid, (0, 0.0))
+            timing_fields = ""
+            if getattr(self, "kvb_stage_timing", False):
+                timing_fields = _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
             logger.info(
                 "KVB REUSE request=%s end_tokens=%d matched_tokens=%d planned_recompute=%d (%.1f%%) "
-                "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f",
+                "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f" + timing_fields,
                 rid, plan.end_tokens, plan.matched_tokens, plan.planned_tokens,
                 100 * plan.planned_tokens / plan.matched_tokens if plan.matched_tokens else 0,
                 fa, gdn, pages, wait_ms,
@@ -3791,6 +3942,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         context = getattr(self, "_kvb_fa_context", None)
         if context is not None:
             context.kvb_fa_reuse = {}
+            context.kvb_stage_timing = None
+        if getattr(self, "_step_timing", None) is not None:
+            self._step_timing.collect()
+            self._step_timing = None
         self._kvb_fa_context = None
         self.kvb_denoised_states.clear()
         if getattr(self, "_kvb_processed_metadata", None) is not None and self.tp_rank % self.tp_size == 0:
@@ -3804,6 +3959,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._progress_kvb_writes(requests=finished_req_ids)
         for rid in finished_req_ids:
             self._write_stats.pop(rid, None)
+            getattr(self, "_stage_totals", {}).pop(rid, None)
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
             self._reuse_totals.pop(rid, None)
         sending, receiving = super().get_finished(finished_req_ids)
@@ -3832,6 +3988,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         for write in self._kvb_writes:
             self._finish_kvb_write(write, publish=False)
         self._kvb_writes.clear()
+        getattr(self, "_timing_pool", []).clear()
+        getattr(self, "_stage_totals", {}).clear()
+        self._step_timing = None
         parent = getattr(super(), "shutdown", None)
         if parent is not None:
             parent()
@@ -3847,5 +4006,6 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._progress_kvb_writes(requests=request_ids or ())
         for rid in request_ids or ():
             self._write_stats.pop(rid, None)
+            getattr(self, "_stage_totals", {}).pop(rid, None)
             getattr(self, "kvb_cross_step_states", {}).pop(rid, None)
             self._reuse_totals.pop(rid, None)

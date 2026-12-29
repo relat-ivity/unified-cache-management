@@ -25,6 +25,9 @@ kvb_adaptive_recompute_ratio: 0.25
 # to compare against synchronous writes. Ordinary prefix I/O is unchanged.
 kvb_async_checkpoint_save: true
 kvb_async_end_save: true
+# Append prefill stage timings to the request's KVB REUSE line on TP rank 0.
+# Disable for throughput benchmarks to remove event recording overhead.
+kvb_stage_timing: true
 # GDN reuse only. Store g + log1p(-sigmoid_gate / key_head_dim) in the
 # existing FP32 sidecar. Set false for the original alpha-only baseline.
 # GDN pages and END snapshots are isolated between modes. FA keys stay shared.
