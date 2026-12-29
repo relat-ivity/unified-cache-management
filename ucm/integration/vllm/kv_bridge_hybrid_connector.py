@@ -871,6 +871,7 @@ class KVBReusePlan:
     end_tokens: int = 0
     matched_tokens: int = 0
     planned_tokens: int = 0
+    cache_fallback_tokens: int = 0
 
 
 @dataclass
@@ -1863,8 +1864,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                         return 0, ()
                     ids = [preceding] + ids
                 # lookup 返回连续命中的最后下标，-1 表示未命中，+1 转为块数。
-                # Intermediate GDN endpoints have independent keys. Let the
-                # worker validate each so one cold endpoint cannot mask later hits.
+                # Physical hashes do not identify intermediate GDN endpoints.
+                # Validate the exact logical keys together after head allocation.
                 lookup_result = len(ids) - 1 if logical and group.is_mamba_all else lookup(list(ids))
                 hits = max(0, min(len(ids), lookup_result + 1))
                 # 前置 checkpoint 和源 block 内偏移不计入可复用 token 数。
@@ -1984,7 +1985,73 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                             budget, len(scores) - scores.count(None), len(scores),
                             {c: heads.count(c) for c in self._head_cuts if c in heads},
                         )
+        if logical and fa_hits:
+            return self._validate_logical_hits(fa_hits, mamba_hits, reuse_plan)
         return fa_hits, mamba_hits
+
+    def _validate_logical_hits(self, fa_hits, mamba_hits, reuse_plan):
+        """Check independent logical pages before a hit restricts cache writes.
+
+        A prefix lookup cannot detect holes among the separately stored GDN
+        endpoints. Keep later valid pairs and their original absolute cuts.
+        """
+        fa_by_start = {(b.chunk_hash, b.destination_start): b for b in fa_hits}
+        pairs = []
+        for block in mamba_hits:
+            fa = fa_by_start.get((block.chunk_hash, block.destination_start))
+            head = block.recompute_until - block.destination_start
+            if fa is None or (not head and block.source_start and any(g.entry_key is None for g in block.groups)):
+                if reuse_plan is not None:
+                    reuse_plan.cache_fallback_tokens += block.length - head
+                continue
+            keys = [key for group in fa.groups for key in group.block_ids]
+            for group in block.groups:
+                endpoint = group.block_ids[0]
+                keys.append(endpoint)
+                if head:
+                    keys.append(self._recompute_checkpoint_key(endpoint, head))
+                elif block.source_start:
+                    # A zero head needs the previous source state except at BOS.
+                    keys.append(group.entry_key)
+            pairs.append((fa, block, keys))
+        if not pairs:
+            return [], []
+
+        # One exact lookup for the whole request, including the TP shards that
+        # workers will read. lookup_all also masks previously reported misses.
+        rank0 = dict.fromkeys(key for _, _, keys in pairs for key in keys)
+        shards = {key: [key, *(hasher(key) for hasher in self._other_rank_hashers)] for key in rank0}
+        scoped = [key for group in shards.values() for key in group]
+        width = 1 + len(self._other_rank_hashers)
+        try:
+            ready = self._rank_consistency.lookup_all(self.store, scoped)
+            if len(ready) != len(scoped):
+                raise ValueError("incomplete KVB logical lookup")
+            present = {key for i, key in enumerate(rank0) if all(ready[i * width : (i + 1) * width])}
+        except Exception as exc:
+            logger.warning("KVB logical lookup failed, computing affected blocks: %s", exc)
+            _record_counter("connector_lookup_errors_total")
+            present = set()
+
+        valid_fa, valid_gdn, hot = [], [], set()
+        for fa, block, keys in pairs:
+            if present.issuperset(keys):
+                valid_fa.append(fa)
+                valid_gdn.append(block)
+                hot.update(keys)
+            elif reuse_plan is not None:
+                # Count only the additional computation beyond the planned head.
+                reuse_plan.cache_fallback_tokens += block.destination_start + block.length - block.recompute_until
+        if hot:
+            # Cache-buffer hits bypass POSIX lookup. Refresh their backing
+            # files too. This is a heat hint, never a guarantee against eviction.
+            try:
+                self.store.prefetch([shard for key in hot for shard in shards[key]])
+            except Exception as exc:
+                logger.debug("KVB logical hotness update failed: %s", exc)
+        # A GC pass can still race the lookup. Workers retain the per-block
+        # load checks and TP agreement before publishing any reuse masks.
+        return valid_fa, valid_gdn
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
@@ -3908,8 +3975,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             self._reuse_totals.pop(rid, None)
             pages, wait_ms = getattr(self, "_write_stats", {}).pop(rid, (0, 0.0))
             timing_fields = ""
+            if plan.cache_fallback_tokens:
+                timing_fields = f" cache_fallback_tokens={plan.cache_fallback_tokens}"
             if getattr(self, "kvb_stage_timing", False):
-                timing_fields = _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
+                timing_fields += _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
             logger.info(
                 "KVB REUSE request=%s end_tokens=%d matched_tokens=%d planned_recompute=%d (%.1f%%) "
                 "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f" + timing_fields,
