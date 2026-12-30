@@ -387,8 +387,29 @@ def install_kvb_cache_write_policy():
     SingleTypeKVCacheManager.cache_blocks = cache_blocks
 
 
+def _kvb_layer_batches(rows, max_elements):
+    """Group consecutive compatible layers and cap each packed operand."""
+    start = 0
+    signature = None
+    width = 1
+    for i, row in enumerate(rows):
+        layout = tuple((x.shape, x.dtype, x.device) if x is not None else None for x in row)
+        if layout != signature or i - start >= width:
+            if i:
+                yield rows[start:i]
+            signature = layout
+            start = i
+            largest = max(x.numel() for x in row if x is not None)
+            width = max(1, max_elements // max(1, largest))
+    if rows:
+        yield rows[start:]
+
+
 class RotaryEmbedding3D:
     """沿用原 KVB 的半维拆分 RoPE，对历史 K 做相对位置旋转。"""
+
+    # Up to 8 MiB per packed FP32 operand. Larger single layers run as-is.
+    _BATCH_ELEMENTS = 2 * 1024 * 1024
 
     @classmethod
     def from_config(cls, config, head_dim, max_position, device="cpu"):
@@ -557,6 +578,24 @@ class RotaryEmbedding3D:
             return output
         # 仅修正 head 的旋转部分，其余维度保持原值。
         return torch.cat((output, key[..., self.head_dim :]), dim=-1)
+
+    def shift_layers(self, tensors, shift):
+        """Rotate one span across compatible layers. A zero shift only copies."""
+        # Both K and V must outlive reuse of the staging slots, even for zero shift.
+        result = []
+        phase = None
+        for batch in _kvb_layer_batches([(t,) for t in tensors], self._BATCH_ELEMENTS):
+            first = batch[0][0]
+            if shift and (phase is None or phase[0].device != first.device):
+                phase = self.constant_phase(shift, first.device)
+            if len(batch) == 1:
+                result.append(self.apply_phase(first, *phase) if shift else first.clone())
+                continue
+            packed = torch.stack([t for (t,) in batch])
+            if shift:
+                packed = self.apply_phase(packed, *phase)
+            result.extend(packed.unbind(0))
+        return result
 
 
 class SingleVllmConfig:
@@ -1021,6 +1060,39 @@ def kvb_fa_reuse_ranges(first, last, recompute_block_end, position, gdn_mask):
         else:
             ranges.append((head_end, last))
     return ranges
+
+
+def _denoise_kvb_layers(rows):
+    """Denoise one logical GDN block across layers, preserving each FP32 token scan."""
+    # Limit each packed FP32 state to 8 MiB. Only new, owned stacks are
+    # mutated: the original endpoint and cut can also feed another block.
+    for batch in _kvb_layer_batches(rows, 2 * 1024 * 1024):
+        if len(batch) == 1:
+            source, gates, cut = batch[0]
+            log_decay = gates.float().cumsum(dim=0)[-1:]
+            clean = source.float()
+            if cut is not None:
+                decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (source.ndim - 2)))
+                clean = clean - decay * cut
+            yield clean, log_decay
+            continue
+
+        sources, gates, cuts = zip(*batch)
+        # [tokens, layers * heads]. The cumulative dimension stays dim=0,
+        # and no scan crosses a block boundary or includes the recomputed head.
+        logs = torch.cat(gates, dim=1).float().cumsum(dim=0)[-1].reshape(len(batch), -1)
+        if cuts[0] is None:
+            # Zero head at the start of the source has no previous state.
+            clean_layers = (source.float() for source in sources)
+        else:
+            decay = logs.exp().reshape(*logs.shape, *([1] * (sources[0].ndim - 2)))
+            correction = torch.stack(cuts)
+            correction.mul_(decay)
+            clean = torch.cat(sources, dim=0)
+            clean.sub_(correction)
+            del correction
+            clean_layers = clean.split(1)
+        yield from zip(clean_layers, logs.split(1))
 
 
 def denoise_gdn(states, g, initial_state=None):
@@ -3289,13 +3361,14 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         spec_map = getattr(self, "_kvb_layer_specs", None)
         if spec_map is None:
             spec_map = layer_name_to_kv_cache_spec(self._kv_cache_config)
-        phase = None
+        fa_layers = []
+        gdn_layers = []
         for name in cache_group.layer_names:
             if name not in self.kv_caches:
                 continue  # 该层可能由流水线中的其他 worker 持有
             spec = spec_map[name][0]
             if isinstance(spec, MambaSpec):
-                self._denoise_mamba_chunk(name, job)
+                self._denoise_mamba_chunk(name, job, gdn_layers)
                 continue
             if not isinstance(spec, FullAttentionSpec) or isinstance(
                 spec, MLAAttentionSpec
@@ -3329,15 +3402,20 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             src_v = temp_v.reshape(-1, *value.shape[2:])[offset : offset + length]
             if src_k.shape[0] != length or src_v.shape[0] != length:
                 raise ValueError("KVB source range outside loaded K/V")
-            # K 按目标减源的位置差旋转，V 保留原值。
-            if chunk.shift:
-                if phase is None or phase[0].device != key.device:
-                    phase = self.rotary_emb_3d.constant_phase(chunk.shift, key.device)
-                src_k = self.rotary_emb_3d.apply_phase(src_k, *phase)
-            else:
-                src_k = src_k.clone()
-            # Rotated keys already own their storage. Values still alias staging.
-            src_v = src_v.clone()
+            fa_layers.append((name, src_k, src_v))
+
+        if gdn_layers:
+            rows = [(span["source_states"], span["g"], cut) for _, span, cut in gdn_layers]
+            for (key, span, _), (clean, logs) in zip(gdn_layers, _denoise_kvb_layers(rows), strict=True):
+                span["states"], span["log_decay"] = clean, logs
+                self.kvb_denoised_states[key] = span
+        if not fa_layers:
+            return
+        # The shift belongs to this job, including lookahead and clipped steps.
+        names, keys, values = zip(*fa_layers)
+        rotated = self.rotary_emb_3d.shift_layers(keys, chunk.shift)
+        copied = self.rotary_emb_3d.shift_layers(values, 0)
+        for name, src_k, src_v in zip(names, rotated, copied, strict=True):
             if is_next_step_fa_chunk:
                 future = self.kvb_next_step_fa_cache.setdefault(
                     (request_id, chunk.chunk_hash, start), {}
@@ -3350,16 +3428,15 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     "start": start, "key": src_k, "value": src_v,
                 }
 
-    def _denoise_mamba_chunk(self, name, job):
+    def _denoise_mamba_chunk(self, name, job, pending=None):
         """去除历史入口贡献并重定本段入口，保留 conv、缓存的对数衰减和源状态。"""
         request_id, chunk_index, request, chunk, group, ids = job
         # 第三个分量在写入时已按策略处理。复用和跨步续接不能重复修正。
         conv, state, g = get_mamba_state_views(
             self.kv_caches[name], group.block_size, self._kv_cache_config.num_blocks
         )
-        state_view = self.kv_cache_layout_kvb.tensor_view(state)[
-            ids[0] : ids[-1] + 1
-        ]
+        staged_states = self.kv_cache_layout_kvb.tensor_view(state)
+        state_view = staged_states[ids[0] : ids[-1] + 1]
         g_view = self.kv_cache_layout_kvb.tensor_view(g)[ids[0] : ids[-1] + 1]
         preceding = int(group.has_previous_state)
         size = chunk.reuse_block_size or group.block_size
@@ -3397,23 +3474,28 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if size != group.block_size and offset not in getattr(self, "_head_cuts", (self.kvb_recompute_tokens,)):
             return
         zero_head = offset == 0 and getattr(self, "_head_ratio", 0)
+        # Only logical spans are guaranteed to cover exactly one endpoint.
+        batch_layer = pending is not None and size != group.block_size
         if zero_head and chunk.source_start + chunk.output_offset == 0:
             # The source starts in the zero state. No predecessor to subtract.
-            selected_clean = source_states.float()
+            cut_state = None
             selected_g = selected_g[0]
-            log_decay = selected_g.float().cumsum(dim=0)[-1:]
+            if not batch_layer:
+                selected_clean = source_states.float()
+                log_decay = selected_g.float().cumsum(dim=0)[-1:]
         elif 0 < offset < size or zero_head:
             if cut_slot is None or state.dtype != torch.float32:
                 # Without the entry state, run this block and keep its fresh FA K/V.
                 return
-            suffix_g = selected_g.reshape(-1, selected_g.shape[-1])[offset:]
-            cut_state = self.kv_cache_layout_kvb.tensor_view(state)[cut_slot]
-            log_decay = suffix_g.float().cumsum(dim=0)[size - offset - 1 :: size]
-            decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (source_states.ndim - 2)))
-            selected_clean = source_states.float() - decay * cut_state
-            selected_g = suffix_g
+            selected_g = selected_g.reshape(-1, selected_g.shape[-1])[offset:]
+            cut_state = staged_states[cut_slot]
+            if not batch_layer:
+                log_decay = selected_g.float().cumsum(dim=0)[size - offset - 1 :: size]
+                decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (source_states.ndim - 2)))
+                selected_clean = source_states.float() - decay * cut_state
             effective_start += offset
         else:
+            batch_layer = False
             initial = state_view[0] if preceding else None
             clean = denoise_gdn(state_view[preceding:], g_view[preceding:], initial)
             log_decay = selected_g.float().sum(dim=1).cumsum(dim=0)
@@ -3423,11 +3505,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (clean.ndim - 2)))
                 selected_clean = selected_clean - decay * clean[first - 1]
         # states 用于组合，source_states 用于非对齐槽位保存，g 按目标 token 写回。
-        self.kvb_denoised_states[(request_id, chunk_index, name)] = {
+        cache_key = (request_id, chunk_index, name)
+        span = {
             "chunk_hash": chunk.chunk_hash,
-            "states": selected_clean,
             "source_states": source_states,
-            "log_decay": log_decay,
             "conv": conv_view[preceding + first : preceding + last],
             "g": selected_g,
             "destination_block_ids": list(slots),
@@ -3440,6 +3521,11 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             "recompute_until": chunk.recompute_until,
             "length": chunk.output_length - (effective_start - start),
         }
+        if batch_layer:
+            pending.append((cache_key, span, cut_state))
+        else:
+            span["states"], span["log_decay"] = selected_clean, log_decay
+            self.kvb_denoised_states[cache_key] = span
 
     def _get_tp_agreed_reuse_flags(self, ready):
         """对各 rank 的就绪标志取交集，任一 rank 失败就禁用该段新增复用。"""
