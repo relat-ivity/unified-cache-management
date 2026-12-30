@@ -911,6 +911,9 @@ class KVBReusePlan:
     matched_tokens: int = 0
     planned_tokens: int = 0
     cache_fallback_tokens: int = 0
+    # Adaptive allocation, counted once before checkpoint admission and step clipping.
+    scored_blocks: int = 0
+    planned_heads: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -1725,8 +1728,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """仅按种子和 chunk 内容生成 hash，支持不同位置的内容匹配。"""
         return self.request_hasher((self._seed, tuple(token_ids)))
 
-    def _process_req(self, all_token_ids, group_block_ids, prefix_len, request_id=""):
-        """从前缀命中终点扫描已结束 chunk，建索引并选最佳历史 cluster。"""
+    def _process_req(self, all_token_ids, group_block_ids, prefix_len, request_id="", *, index_prefix=True):
+        """普通前缀也可作为后续请求的历史源，当前请求只匹配前缀之后的完整 chunk。"""
         info = KVClusterInfo()
         reuse_size = getattr(self, "kvb_reuse_block_size", self.block_size)
         partial_pages = getattr(self, "kvb_reuse_alignment", reuse_size) < self.block_size
@@ -1742,9 +1745,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 for group, ids in zip(self.group_manager.groups_by_id, group_block_ids)
             )
             group_block_ids = [ids + [key] for ids, key in zip(group_block_ids, info.tail_keys)]
-        # 已命中的 prefix 不再参与内容 chunk 匹配。
-        start = prefix_len
-        for end in range(prefix_len, len(all_token_ids)):
+        # A physical prefix can bisect a document. Hash it from the true END
+        # boundary for publication. A private END resume publishes no history.
+        start = 0 if index_prefix else prefix_len
+        for end in range(start, len(all_token_ids)):
             if not is_token_in_chunk_end(all_token_ids[end], self.chunk_end_token_ids):
                 continue
             # 仅登记 END 结束且不少于 512 token 的 chunk。
@@ -1785,9 +1789,12 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             start = end + 1
         if not info.chunk_hash_ids:
             return None, None
-        best_id = self.kv_cluster_map.search_top_one(
-            info.chunk_hash_ids, info.chunk_lens, request_id
-        )
+        candidates = info.chunk_hash_ids
+        if index_prefix and prefix_len:
+            candidates = [key for key in candidates if info.chunk_start_positions[key] >= prefix_len]
+        best_id = None
+        if candidates:
+            best_id = self.kv_cluster_map.search_top_one(candidates, info.chunk_lens, request_id)
         return info, best_id
 
     def get_kvbridge_matched_tokens(self, request, group_block_ids, prefix_hit_len, reuse_plan=None):
@@ -1795,7 +1802,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if _request_has_extra_hash_semantics(request):
             return None, [], []
         info, best_id = self._process_req(
-            request.all_token_ids, group_block_ids, prefix_hit_len, request.request_id
+            request.all_token_ids, group_block_ids, prefix_hit_len, request.request_id,
+            index_prefix=getattr(request, "_ucm_end_prefix_pending", None) is None,
         )
         if info is None:
             return None, [], []
@@ -1803,7 +1811,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         fa_hits, mamba_hits = [], []
         if best_id is not None:
             fa_hits, mamba_hits = self.get_hit_meta(
-                request, cluster, self.kv_cluster_map.candidates[best_id], reuse_plan
+                request, cluster, self.kv_cluster_map.candidates[best_id], reuse_plan,
+                prefix_len=prefix_hit_len,
             )
         return cluster, fa_hits, mamba_hits
 
@@ -1869,7 +1878,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         # chunk 命中仅生成候选，不增加 scheduler 认为已计算的 token 数。
         return matched, async_load
 
-    def get_hit_meta(self, request, new_cluster, best_cluster, reuse_plan=None):
+    def get_hit_meta(self, request, new_cluster, best_cluster, reuse_plan=None, *, prefix_len=0):
         """检查历史缓存，分别返回 FA 和 GDN 的请求级复用范围。"""
         block_size = getattr(self, "kvb_reuse_block_size", self.block_size)
         alignment = getattr(self, "kvb_reuse_alignment", block_size)
@@ -1995,7 +2004,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         fa_hits, mamba_hits = [], []
         # 相同 chunk hash 只检查一次，位置沿用索引中记录的最后一次出现。
         for key in dict.fromkeys(current.chunk_hash_ids):
-            if key not in old.chunk_lens:
+            # The winning cluster may also contain a chunk covered by HBM or UCM.
+            if key not in old.chunk_lens or current.chunk_start_positions[key] < prefix_len:
                 continue
             source_origin = old.chunk_start_positions[key]
             src, source_end = full_source_block_range(
@@ -2049,14 +2059,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                     fa_hits[fa_start:fa_start + len(blocks)] = planned_fa
                     if reuse_plan is not None:
                         reuse_plan.planned_tokens += sum(heads)
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug(
-                            "KVB ADAPT request=%s chunk_start=%d planned=%d/%d budget=%d "
-                            "scored_blocks=%d/%d heads=%s",
-                            getattr(request, "request_id", ""), dst, sum(heads), mamba_length,
-                            budget, len(scores) - scores.count(None), len(scores),
-                            {c: heads.count(c) for c in self._head_cuts if c in heads},
-                        )
+                        reuse_plan.scored_blocks += len(scores) - scores.count(None)
+                        counts = reuse_plan.planned_heads
+                        for head in heads:
+                            counts[head] = counts.get(head, 0) + 1
         if logical and fa_hits:
             return self._validate_logical_hits(fa_hits, mamba_hits, reuse_plan)
         return fa_hits, mamba_hits
@@ -4060,17 +4066,26 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 continue
             self._reuse_totals.pop(rid, None)
             pages, wait_ms = getattr(self, "_write_stats", {}).pop(rid, (0, 0.0))
-            timing_fields = ""
+            extra = ""
+            if plan.planned_heads:
+                total = sum(plan.planned_heads.values())
+                histogram = ",".join(f"{head}:{count}" for head, count in sorted(plan.planned_heads.items()))
+                extra = (
+                    f" scored_blocks={plan.scored_blocks}/{total} ({plan.scored_blocks / total:.1%})"
+                    f" planned_heads={histogram}"
+                )
+            elif getattr(self, "_head_ratio", 0):
+                extra = " scored_blocks=0/0 planned_heads=-"
             if plan.cache_fallback_tokens:
-                timing_fields = f" cache_fallback_tokens={plan.cache_fallback_tokens}"
+                extra += f" cache_fallback_tokens={plan.cache_fallback_tokens}"
             if getattr(self, "kvb_stage_timing", False):
-                timing_fields += _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
+                extra += _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
             logger.info(
                 "KVB REUSE request=%s end_tokens=%d matched_tokens=%d planned_recompute=%d (%.1f%%) "
-                "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f" + timing_fields,
+                "fa_reused_tokens=%d gdn_reused_tokens=%d async_pages=%d write_wait_ms=%.2f%s",
                 rid, plan.end_tokens, plan.matched_tokens, plan.planned_tokens,
                 100 * plan.planned_tokens / plan.matched_tokens if plan.matched_tokens else 0,
-                fa, gdn, pages, wait_ms,
+                fa, gdn, pages, wait_ms, extra,
             )
 
     def clear_connector_metadata(self):
