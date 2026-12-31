@@ -185,10 +185,11 @@ class _KVBWrite:
 class _KVBStageTiming:
     """One prefill dispatch. Share event boundaries and never wait for a timestamp."""
 
-    STAGES = ("load", "denoise", "rope", "gdn_pack", "gdn_core", "fa_pack", "save")
+    STAGES = ("load", "denoise", "rope", "gdn_pack", "gdn_core", "fa_pack", "fa_core", "fa_proj", "save", "prefix_io")
     MAX_POOL = 1024
+    MAX_OPERATOR_POOL = 2048
 
-    def __init__(self, device, requests, totals, pool):
+    def __init__(self, device, requests, totals, pool, *, operators=False):
         self.device = device
         self.requests = frozenset(requests)
         self.batch = self.requests
@@ -197,6 +198,10 @@ class _KVBStageTiming:
         self.events = []
         self.spans = []
         self.stage = None
+        self.stage_start = None
+        self.operator = None
+        self.operator_start = None
+        self.operators = operators
         self.owners = ()
         self.failed = False
 
@@ -207,16 +212,16 @@ class _KVBStageTiming:
             if rid in self.requests:
                 row = self.totals.setdefault(rid, {})
                 row[stage] = row.get(stage, 0.0) + ms
+                if stage.startswith("op_"):
+                    key = stage + "_calls"
+                    row[key] = row.get(key, 0) + 1
                 if len(owners) > 1:
                     row["shared"] = True
 
     def begin(self, stage, rid=None):
         self.switch(stage, self.batch if rid is None else (rid,))
 
-    def switch(self, stage=None, owners=None):
-        """Close the previous interval, optionally starting another at the same event."""
-        if self.stage is None and stage is None:
-            return
+    def _record(self):
         if not self.failed:
             try:
                 if self.pool:
@@ -228,15 +233,42 @@ class _KVBStageTiming:
             except Exception:
                 # Profiling is optional. Do not fall back to a blocking clock.
                 self.failed = True
+        return len(self.events) - 1
+
+    @property
+    def op(self):
+        return self._operator_boundary if self.operators else None
+
+    def _operator_boundary(self, name=None, *, at=None):
+        """Record a nested operator span without splitting its parent stage."""
+        if self.stage is None or (self.operator is None and name is None):
+            return
+        boundary = self._record() if at is None else at
+        if self.operator is not None:
+            self.spans.append((self.operator, self.owners, self.operator_start, boundary))
+        self.operator = "op_" + name if name else None
+        self.operator_start = boundary
+
+    def switch(self, stage=None, owners=None):
+        """Close the previous interval, optionally starting another at the same event."""
+        if self.stage is None and stage is None:
+            return
+        boundary = self._record()
+        if self.operator is not None:
+            self._operator_boundary(at=boundary)
         if self.stage is not None:
-            self.spans.append((self.stage, self.owners, len(self.events) - 1))
+            self.spans.append((self.stage, self.owners, self.stage_start, boundary))
         self.stage = stage
+        self.stage_start = boundary
         if owners is not None:
             self.owners = owners
 
     def collect(self):
         # Called only after the connector's existing cleanup barrier. Do not
         # record a new event here, even if a forward exited unexpectedly.
+        if self.operator is not None:
+            self.add(self.operator, self.owners, float("nan"))
+            self.operator = None
         if self.stage is not None:
             self.add(self.stage, self.owners, float("nan"))
         ready = []
@@ -245,16 +277,17 @@ class _KVBStageTiming:
                 ready.append(bool(event.query()))
             except Exception:
                 ready.append(False)
-        for stage, owners, end in self.spans:
+        for stage, owners, start, end in self.spans:
             ms = float("nan")
-            if not self.failed and ready[end - 1] and ready[end]:
+            if not self.failed and ready[start] and ready[end]:
                 try:
-                    ms = self.device.elapsed_time_ms(self.events[end - 1], self.events[end])
+                    ms = self.device.elapsed_time_ms(self.events[start], self.events[end])
                 except Exception:
                     pass
             self.add(stage, owners, ms)
+        pool_limit = self.MAX_OPERATOR_POOL if self.operators else self.MAX_POOL
         for event, done in zip(self.events, ready):
-            if done and len(self.pool) < self.MAX_POOL:
+            if done and len(self.pool) < pool_limit:
                 self.pool.append(event)
         self.events.clear()
         self.spans.clear()
@@ -262,7 +295,12 @@ class _KVBStageTiming:
 
     @classmethod
     def summary(cls, row):
+        # Missing hooks on older workers must not look like zero compute time.
+        row = {"fa_core": float("nan"), "fa_proj": float("nan"), **row}
         fields = " ".join(f"{stage}_ms={row.get(stage, 0.0):.2f}" for stage in cls.STAGES)
+        fields += f" fa_compute_ms={row['fa_core'] + row['fa_proj']:.2f}"
+        for name in sorted(k for k in row if k.startswith("op_") and not k.endswith("_calls")):
+            fields += f" {name}_ms={row[name]:.3f} {name}_calls={row[name + '_calls']}"
         return f" {fields} shared_batch={int(row.get('shared', False))}"
 
 
@@ -914,6 +952,28 @@ class KVBReusePlan:
     # Adaptive allocation, counted once before checkpoint admission and step clipping.
     scored_blocks: int = 0
     planned_heads: dict[int, int] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    prefix_tokens: int = 0
+
+    @staticmethod
+    def common_reuse(stats, rid, fa, gdn):
+        """Intersect actual skipped positions across layers on this prefill step."""
+        if not fa or not gdn:
+            return 0
+        fa_spans = stats.get("fa_skipped", {}).get(rid)
+        gdn_spans = stats.get("gdn_skipped", {}).get(rid)
+        if not fa_spans or not gdn_spans:
+            # A worker with the old counters cannot distinguish FA-only merges.
+            return float("nan")
+        # Identical layers have already been deduplicated. Host bitsets also
+        # handle different subdivisions of the same span across FA and GDN.
+        common = -1
+        for intervals in fa_spans | gdn_spans:
+            mask = 0
+            for first, last in intervals:
+                mask |= ((1 << int(last - first)) - 1) << int(first)
+            common &= mask
+        return common.bit_count()
 
 
 @dataclass
@@ -1065,18 +1125,24 @@ def kvb_fa_reuse_ranges(first, last, recompute_block_end, position, gdn_mask):
     return ranges
 
 
-def _denoise_kvb_layers(rows):
+def _denoise_kvb_layers(rows, *, op=None):
     """Denoise one logical GDN block across layers, preserving each FP32 token scan."""
     # Limit each packed FP32 state to 8 MiB. Only new, owned stacks are
     # mutated: the original endpoint and cut can also feed another block.
     for batch in _kvb_layer_batches(rows, 2 * 1024 * 1024):
+        if op is not None:
+            op("kvb_scan")
         if len(batch) == 1:
             source, gates, cut = batch[0]
             log_decay = gates.float().cumsum(dim=0)[-1:]
+            if op is not None:
+                op("kvb_correct" if cut is not None else None)
             clean = source.float()
             if cut is not None:
                 decay = log_decay.exp().reshape(*log_decay.shape, *([1] * (source.ndim - 2)))
                 clean = clean - decay * cut
+            if op is not None:
+                op()
             yield clean, log_decay
             continue
 
@@ -1084,6 +1150,8 @@ def _denoise_kvb_layers(rows):
         # [tokens, layers * heads]. The cumulative dimension stays dim=0,
         # and no scan crosses a block boundary or includes the recomputed head.
         logs = torch.cat(gates, dim=1).float().cumsum(dim=0)[-1].reshape(len(batch), -1)
+        if op is not None:
+            op("kvb_correct" if cuts[0] is not None else None)
         if cuts[0] is None:
             # Zero head at the start of the source has no previous state.
             clean_layers = (source.float() for source in sources)
@@ -1095,6 +1163,8 @@ def _denoise_kvb_layers(rows):
             clean.sub_(correction)
             del correction
             clean_layers = clean.split(1)
+        if op is not None:
+            op()
         yield from zip(clean_layers, logs.split(1))
 
 
@@ -1442,6 +1512,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self.kvb_stage_timing = self.launch_config.get("kvb_stage_timing", True)
         if not isinstance(self.kvb_stage_timing, bool):
             raise ValueError("kvb_stage_timing must be a boolean")
+        self.kvb_operator_timing = self.launch_config.get("kvb_operator_timing", False)
+        if not isinstance(self.kvb_operator_timing, bool):
+            raise ValueError("kvb_operator_timing must be a boolean")
+        self.kvb_stage_timing = self.kvb_stage_timing or self.kvb_operator_timing
         self._step_timing = None
         self._stage_totals = {}
         self._timing_pool = []
@@ -1517,7 +1591,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         self._kvb_restored_cross_step_states = {}
         self.rotary_emb_3d = None
         self._kvb_processed_metadata = None
-        self._reuse_totals: dict[str, tuple[int, int]] = {}
+        self._reuse_totals: dict[str, tuple[int, int, int | float]] = {}
         self._step_reuse_stats = None
 
         if role == KVConnectorRole.SCHEDULER and self.chunk_end_token_ids:
@@ -1836,6 +1910,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         )
         # 用扩展对象替换 HLA metadata，保留前缀命中和各组 block 信息。
         self.requests_meta[request.request_id] = meta
+        meta.reuse_plan.prompt_tokens = request.num_prompt_tokens
         meta.cache_write_limit = getattr(request, "_ucm_kvb_cache_write_limit", None)
         if not async_load:
             point = self._match_end_prefix(request, meta, num_computed_tokens + matched)
@@ -2429,6 +2504,13 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 )
         score_targets = {}
         checkpoints = self._recompute_checkpoint_plan(req_meta, step_start, step_end, score_targets)
+        plan = None
+        if step_start < step_end == req_meta.num_token_ids and self.chunk_end_token_ids:
+            plan = getattr(req_meta, "reuse_plan", None)
+            if plan is not None:
+                plan.prompt_tokens = plan.prompt_tokens or req_meta.num_token_ids
+                # A resumed END already covers the ordinary HBM/external prefix.
+                plan.prefix_tokens = max(plan.end_tokens, total_hit_tokens)
         return KVBRequestDispatchMeta(
             load_block_ids=(load_ucm_ids, load_vllm_ids),
             dump_block_ids=(dump_ucm_ids, dump_vllm_ids),
@@ -2450,10 +2532,7 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
             end_prefix_attempt=uuid4().bytes if save_point is not None else b"",
             recompute_checkpoints=checkpoints,
             prefix_d_targets=score_targets,
-            reuse_plan=(
-                getattr(req_meta, "reuse_plan", None)
-                if step_start < step_end == req_meta.num_token_ids and self.chunk_end_token_ids else None
-            ),
+            reuse_plan=plan,
             tail_pages=tail_pages,
         )
 
@@ -2772,7 +2851,9 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         duration_ms = (time.perf_counter() - start) * 1000
         timing = getattr(self, "_step_timing", None)
         if timing is not None:
-            timing.add("load", [rid for rid, _ in requests], duration_ms)
+            owners = [rid for rid, _ in requests]
+            timing.add("load", owners, duration_ms)
+            timing.add("prefix_io", owners, duration_ms)
         ucmmetrics.update_stats(
             {
                 "load_requests_num": requests_loaded,
@@ -3026,6 +3107,8 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         if timing is not None:
             save_started = time.perf_counter()
         self._save_prefix(metadata)
+        if timing is not None:
+            prefix_ms = (time.perf_counter() - save_started) * 1000
         context = self._kvb_fa_context
         self._save_recompute_checkpoints(metadata, context)
         if timing is not None:
@@ -3036,6 +3119,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 or getattr(req, "tail_pages", None) or getattr(req, "prefix_d_targets", None)
             ]
             timing.add("save", owners, elapsed)
+            # This is a subset of save_ms. Charge the same shared interval to
+            # every owner so the report can separate ordinary prefix I/O.
+            if any(req.dump_block_ids[0] for req in metadata.request_meta.values()):
+                timing.add("prefix_io", owners, prefix_ms)
         captured = getattr(context, "kvb_end_prefix_states", {})
         state_layers = {
             name for group in self._kv_cache_config.kv_cache_groups
@@ -3125,7 +3212,10 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 if getattr(req, "timing_prefill", False) or getattr(req, "end_prefix_load", None) is not None
             )
             if owners:
-                timing = _KVBStageTiming(self.device, owners, self._stage_totals, self._timing_pool)
+                timing = _KVBStageTiming(
+                    self.device, owners, self._stage_totals, self._timing_pool,
+                    operators=getattr(self, "kvb_operator_timing", False),
+                )
                 # A dense GDN or packed FA launch may also include decode rows.
                 # Mark it shared without accumulating timing for decode requests.
                 inputs = getattr(forward_context, "kvb_gdn_inputs", None)
@@ -3410,17 +3500,24 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
                 raise ValueError("KVB source range outside loaded K/V")
             fa_layers.append((name, src_k, src_v))
 
+        op = getattr(getattr(self, "_step_timing", None), "op", None)
         if gdn_layers:
             rows = [(span["source_states"], span["g"], cut) for _, span, cut in gdn_layers]
-            for (key, span, _), (clean, logs) in zip(gdn_layers, _denoise_kvb_layers(rows), strict=True):
+            for (key, span, _), (clean, logs) in zip(gdn_layers, _denoise_kvb_layers(rows, op=op), strict=True):
                 span["states"], span["log_decay"] = clean, logs
                 self.kvb_denoised_states[key] = span
         if not fa_layers:
             return
         # The shift belongs to this job, including lookahead and clipped steps.
         names, keys, values = zip(*fa_layers)
+        if op is not None:
+            op("kvb_rope" if chunk.shift else "kvb_k_copy")
         rotated = self.rotary_emb_3d.shift_layers(keys, chunk.shift)
+        if op is not None:
+            op("kvb_v_copy")
         copied = self.rotary_emb_3d.shift_layers(values, 0)
+        if op is not None:
+            op()
         for name, src_k, src_v in zip(names, rotated, copied, strict=True):
             if is_next_step_fa_chunk:
                 future = self.kvb_next_step_fa_cache.setdefault(
@@ -4052,33 +4149,43 @@ class UCMKvBridgeHybridConnector(UCMHybridLinearAttentionConnector):
         """Count each token once across layers and sum over prefill steps."""
         for rid, request in metadata.request_meta.items():
             plan = getattr(request, "reuse_plan", None)
-            if plan is None and not (
+            if plan is None and not getattr(request, "timing_prefill", False) and not (
                 getattr(request, "load_chunk_meta", ()) or getattr(request, "mamba_load_chunk_meta", ())
             ):
                 continue
-            fa, gdn = self._reuse_totals.get(rid, (0, 0))
+            fa, gdn, reused = self._reuse_totals.get(rid, (0, 0, 0))
             if stats:
-                fa += min((layer.get(rid, 0) for layer in stats.get("fa", {}).values()), default=0)
-                gdn += min((layer.get(rid, 0) for layer in stats.get("mamba", {}).values()), default=0)
+                step_fa = min((layer.get(rid, 0) for layer in stats.get("fa", {}).values()), default=0)
+                step_gdn = min((layer.get(rid, 0) for layer in stats.get("mamba", {}).values()), default=0)
+                fa += step_fa
+                gdn += step_gdn
+                reused += KVBReusePlan.common_reuse(stats, rid, step_fa, step_gdn)
             if plan is None:
                 if fa or gdn:
-                    self._reuse_totals[rid] = (fa, gdn)
+                    self._reuse_totals[rid] = (fa, gdn, reused)
                 continue
             self._reuse_totals.pop(rid, None)
             pages, wait_ms = getattr(self, "_write_stats", {}).pop(rid, (0, 0.0))
-            extra = ""
+            new_tokens = max(0, plan.prompt_tokens - plan.prefix_tokens)
+            ratio = reused / new_tokens if new_tokens else float("nan")
+            extra = (
+                f" prompt_tokens={plan.prompt_tokens} prefix_tokens={plan.prefix_tokens} new_tokens={new_tokens}"
+                f" kvb_reused_tokens={reused} kvb_reuse_ratio={ratio:.6f}"
+            )
             if plan.planned_heads:
                 total = sum(plan.planned_heads.values())
                 histogram = ",".join(f"{head}:{count}" for head, count in sorted(plan.planned_heads.items()))
-                extra = (
+                extra += (
                     f" scored_blocks={plan.scored_blocks}/{total} ({plan.scored_blocks / total:.1%})"
                     f" planned_heads={histogram}"
                 )
             elif getattr(self, "_head_ratio", 0):
-                extra = " scored_blocks=0/0 planned_heads=-"
+                extra += " scored_blocks=0/0 planned_heads=-"
             if plan.cache_fallback_tokens:
                 extra += f" cache_fallback_tokens={plan.cache_fallback_tokens}"
             if getattr(self, "kvb_stage_timing", False):
+                if getattr(self, "kvb_operator_timing", False):
+                    extra += " operator_timing=1"
                 extra += _KVBStageTiming.summary(self._stage_totals.pop(rid, {}))
             logger.info(
                 "KVB REUSE request=%s end_tokens=%d matched_tokens=%d planned_recompute=%d (%.1f%%) "
