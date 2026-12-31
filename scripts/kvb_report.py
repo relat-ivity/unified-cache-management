@@ -1,7 +1,8 @@
-"""Compare R3 vs R5 in a server log or R5 across two client runs.
+"""Compare R5 across two runs using the four paths below by default.
 
 python scripts/kvb_report.py
 python scripts/kvb_report.py --compare-r5 baseline.jsonl candidate.jsonl
+python scripts/kvb_report.py vllm_kvb.log --predictions results.jsonl
 """
 
 import argparse
@@ -14,12 +15,16 @@ import sys
 from pathlib import Path
 
 
-# 默认路径相对于运行脚本时的当前目录。
+# 直接运行时比较 A、B 两轮的 Request 5。路径相对于运行命令的目录。
+LOG_A = Path("vllm_kvb_a.log")
+JSONL_A = Path("kvb_a.jsonl")
+LOG_B = Path("vllm_kvb_b.log")
+JSONL_B = Path("kvb_b.jsonl")
+R5_CSV = Path("kvb_r5_compare.csv")
+
+# 显式指定单份日志或 --predictions 时保留 R3 与 R5 的对比。
 DEFAULT_LOG = Path("vllm_kvb.log")
 DEFAULT_CSV = Path("kvb_report.csv")
-R5_CSV = Path("kvb_r5_compare.csv")
-DEFAULT_PREDICTIONS = Path("predictions.jsonl")
-EXAMPLE_PREDICTIONS = Path("test_pc_kvb_mfqa_beta_selective_recomp256_block1536_chunk2.jsonl")
 GROUP_SIZE = 5
 STAGES = (
     "ttft", "load", "denoise", "rope", "fa_pack", "fa_core", "fa_proj",
@@ -82,9 +87,8 @@ def duration_ms(record, field, unit="s"):
     return ms if ms is not None and ms >= 0 else None
 
 
-def attach_ttft(rows, path, unit):
-    """Use the streaming client's clock. The connector finishes before the first token reaches it."""
-    records = read_predictions(path)
+def match_requests(rows, records):
+    """Return server rows in client file order, keeping holes for missing summaries."""
     by_id = {row["request"]: row for row in rows if row}
     # vLLM may append a random eight-hex-digit suffix to the public chat completion ID.
     aliases = {}
@@ -105,7 +109,7 @@ def attach_ttft(rows, path, unit):
         if len(records) != len(rows):
             raise ValueError("评测结果没有请求 ID，且条数与日志不一致，无法按顺序对齐。")
         warn("评测结果没有请求 ID，按完整五请求序列的行号对齐。")
-    used = set()
+    used, matched = set(), []
     for index, record in enumerate(records):
         if keyed:
             rid = client_id(record)
@@ -115,16 +119,25 @@ def attach_ttft(rows, path, unit):
             row = rows[case] if case < len(rows) else None
         else:
             row = rows[index]
+        matched.append(row)
         if row is None:
             continue
         if row["request"] in used:
-            raise ValueError(f"TTFT 重复匹配请求 {row['request']}")
+            raise ValueError(f"重复匹配请求 {row['request']}")
         used.add(row["request"])
-        row["ttft_ms"] = duration_ms(record, "ttft", unit)
     if not used:
         raise ValueError("没有匹配的请求 ID，请确认客户端结果和服务端日志来自同一轮。")
     if len(used) < len(by_id):
-        warn(f"客户端匹配 {len(used)}/{len(by_id)} 个请求，未匹配的 TTFT 留空。")
+        warn(f"客户端匹配 {len(used)}/{len(by_id)} 个服务端请求。")
+    return matched
+
+
+def attach_ttft(rows, path, unit):
+    """Use the streaming client's clock. The connector finishes before the first token reaches it."""
+    records = read_predictions(path)
+    for record, row in zip(records, match_requests(rows, records)):
+        if row is not None:
+            row["ttft_ms"] = duration_ms(record, "ttft", unit)
 
 
 def total(*values):
@@ -215,6 +228,10 @@ def compare(rows):
         pairs.append((group, batch[2], batch[4]))
     if not pairs:
         raise ValueError("未找到完整的五请求分组，请检查日志和起始位置。")
+    return compare_pairs(pairs)
+
+
+def compare_pairs(pairs, labels=("R3", "R5", "R5-R3")):
     if any(row["shared"] for _, a, b in pairs for row in (a, b)):
         warn("有共享 batch，耗时包含同批次其他请求的执行时间。")
     # Use the same valid pairs for both means of each metric.
@@ -241,7 +258,7 @@ def compare(rows):
     if "fa_core_ms" in incomplete.get(0, []):
         warn("请确认已部署新版 Ascend 计时逻辑，并打开 kvb_stage_timing。")
     if "ttft_ms" in incomplete.get(0, []):
-        warn("服务端汇总无法推算客户端 TTFT，请用 --predictions 指定逐请求评测结果。")
+        warn("服务端汇总无法推算客户端 TTFT，请检查客户端评测文件及其中的 ttft 字段。")
     if "prefix_io_ms" in incomplete.get(0, []):
         warn("缺少 prefix_io_ms，无法从缓存耗时中分离普通前缀读写，KVB 开销留空。")
     result = []
@@ -258,7 +275,7 @@ def compare(rows):
                 valid = [item[key] for item in comparisons if item[key] is not None]
                 saved[key] = statistics.mean(valid) if valid else None
         diff.update(saved)
-        for kind, row in (("R3", a), ("R5", b), ("R5-R3", diff)):
+        for kind, row in zip(labels, (a, b, diff)):
             result.append({"group": label, "row": kind, **row})
     return result
 
@@ -282,40 +299,61 @@ def print_table(rows, fields):
         print("  ".join(cell.rjust(width) for cell, width in zip(line, widths)))
 
 
-def r5_records(records, path, by_case):
+def r5_records(records, path, by_case, log, skip, block_size):
     # online_test_kvb.py numbers requests from zero, including R1 through R4.
-    result = {}
-    for index, record in enumerate(records):
-        if by_case:
+    indices = range(len(records))
+    if by_case:
+        indices = []
+        for line, record in enumerate(records, 1):
             match = re.fullmatch(r"case_(\d+)", str(record.get("id", "")))
             if not match:
-                raise ValueError(f"{path} 第 {index + 1} 条缺少有效的 case_N 编号，无法对齐。")
-            index = int(match[1])
+                raise ValueError(f"{path} 第 {line} 条缺少有效的 case_N 编号，无法对齐。")
+            indices.append(int(match[1]))
+    matched = [None] * len(records)
+    if log:
+        with log.open(encoding="utf-8-sig", errors="replace") as source:
+            requests = read_requests(source, block_size)[skip:]
+        # The example client records case_N locally, not in the HTTP payload.
+        # A missing lookup AND summary would shift every later positional match.
+        if by_case and not any(r.get("request_id") for r in records):
+            if len(requests) != max(indices) + 1:
+                raise ValueError(f"{log} 有 {len(requests)} 个请求，与 {path} 的 case 编号范围不符，请检查预热和漏行。")
+        matched = match_requests(requests, records)
+    result = {}
+    for index, record, server in zip(indices, records, matched):
         if (index + 1) % GROUP_SIZE:
             continue
         if index in result:
             raise ValueError(f"{path} 中的 R5 重复出现 case_{index}。")
-        result[index] = record
+        result[index] = record, server
     return result
 
 
-def compare_r5(first, second, unit):
+def compare_r5(first, second, unit, logs=None, skip=0, block_size=1536):
     a, b = read_predictions(first), read_predictions(second)
     by_case = any(str(r.get("id", "")).startswith("case_") for records in (a, b) for r in records)
     if not by_case:
         if len(a) != len(b) or len(a) % GROUP_SIZE:
             raise ValueError("缺少 case_N 编号，按顺序对齐要求两份文件等长且每组 5 条完整。")
         warn("缺少 case_N 编号，按文件顺序比较每第 5 条，请确认两次运行的样本顺序相同。")
-    left, right = r5_records(a, first, by_case), r5_records(b, second, by_case)
+    log_a, log_b = logs or (None, None)
+    left = r5_records(a, first, by_case, log_a, skip, block_size)
+    right = r5_records(b, second, by_case, log_b, skip, block_size)
     for index in sorted(left.keys() ^ right.keys()):
         warn(f"{second if index in left else first} 缺少 case_{index}，跳过该组。")
-    rows = []
+    rows, pairs = [], []
     for index in sorted(left.keys() & right.keys()):
-        a, b = left[index], right[index]
+        (a, server_a), (b, server_b) = left[index], right[index]
+        group = (index + 1) // GROUP_SIZE
+        if logs and (server_a is None or server_b is None):
+            warn(f"第 {group} 组缺少 R5 服务端汇总，跳过该组。")
+            continue
         x, y = a.get("text"), b.get("text")
         valid = all(isinstance(t, str) and t.strip() for t in (x, y))
-        row = {"group": (index + 1) // GROUP_SIZE, "id": f"case_{index}" if by_case else "",
-               "text_equal": x == y if valid else None, "a_text": x, "b_text": y}
+        row = {
+            "group": group, "id": f"case_{index}" if by_case else "",
+            "text_equal": x == y if valid else None, "a_text": x, "b_text": y,
+        }
         for field in ("ttft", "total_time"):
             scale = unit if field == "ttft" else "s"
             before, after = duration_ms(a, field, scale), duration_ms(b, field, scale)
@@ -324,14 +362,50 @@ def compare_r5(first, second, unit):
             row[f"b_{field}_ms"] = after
             row[f"{field}_saved_ms"] = saved
             row[f"{field}_saved_pct"] = 100 * saved / before if before and saved is not None else None
+        if logs:
+            server_a["ttft_ms"], server_b["ttft_ms"] = row["a_ttft_ms"], row["b_ttft_ms"]
+            pairs.append((group, server_a, server_b))
         rows.append(row)
     if not rows:
-        raise ValueError("两份文件没有可配对的 R5 请求。")
+        raise ValueError("没有可配对的 R5 请求。")
+    if pairs:
+        add_r5_metrics(rows, pairs)
     return rows
 
 
-def report_r5(first, second, unit, output):
-    rows = compare_r5(first, second, unit)
+def add_r5_metrics(rows, pairs):
+    report = compare_pairs(pairs, ("A", "B", "B-A"))
+    operators = [key for key in report[-1] if OP_FIELD.fullmatch(key)]
+    costs = {k: v for k, v in SAVINGS.items() if not k.startswith(("r3_", "r5_", "ttft_"))}
+    for i, row in enumerate(rows):
+        a, b, diff = report[3 * i:3 * i + 3]
+        row["a_request"], row["b_request"] = a["request"], b["request"]
+        for key in (*FIELDS, *operators):
+            row[f"a_{key}"], row[f"b_{key}"] = a.get(key), b.get(key)
+            row[f"delta_{key}"] = diff[key]
+        row.update({key: diff[key] for key in costs})
+    print("R5 配对均值，delta 为 B 减 A，复用率差值单位为百分点，耗时单位为 ms。")
+    print_table(report[-3:], TOKENS)
+    print_table(report[-3:], TIMES)
+    print("saved 为 A 减 B，extra 为 B 减 A。")
+    print_table([dict(report[-1], row="BvsA")], costs)
+    if operators:
+        print("算子耗时和调用次数的配对均值")
+        for key in operators:
+            print(key, *(f"{r['row']}={r[key]:.3f}" if r.get(key) is not None else f"{r['row']}=-"
+                         for r in report[-3:]))
+
+
+def report_r5(first, second, unit, output, logs=None, skip=0, block_size=1536):
+    inputs = [first, second, *(logs or ())]
+    if output.resolve() in {p.resolve() for p in inputs}:
+        raise ValueError("CSV 不能覆盖输入文件")
+    missing = [str(p) for p in inputs if not p.is_file()]
+    if missing:
+        raise ValueError("找不到输入文件 " + "、".join(missing))
+    if logs:
+        print(f"R5 对比 A={logs[0]} + {first}，B={logs[1]} + {second}")
+    rows = compare_r5(first, second, unit, logs, skip, block_size)
     valid = [r for r in rows if r["text_equal"] is not None]
     same = sum(r["text_equal"] for r in valid)
     print(f"A={first}  B={second}  R5 配对 {len(rows)} 组，节省量为 A 减 B。")
@@ -358,8 +432,8 @@ def report_r5(first, second, unit, output):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="按请求首次出现顺序每 5 条为一组，比较 R3 和 R5。")
-    parser.add_argument("log", nargs="?", type=Path, help="服务端日志，默认 ./vllm_kvb.log")
+    parser = argparse.ArgumentParser(description="默认用脚本顶部的两份日志和两份 JSONL 对比两轮 R5。")
+    parser.add_argument("log", nargs="?", type=Path, help="指定单份日志时比较同一轮 R3 和 R5")
     parser.add_argument("--compare-r5", nargs=2, type=Path, metavar=("A", "B"),
                         help="仅比较两次客户端结果的 R5 回答、TTFT 和总耗时，默认输出 kvb_r5_compare.csv")
     parser.add_argument("--predictions", type=Path, help="客户端逐请求 JSONL、JSON 或 CSV，支持 ttft_ms 和 ttft")
@@ -368,25 +442,20 @@ def main():
     parser.add_argument("--skip", type=int, default=0, help="分组前跳过的请求数，例如预热请求")
     parser.add_argument("--block-size", type=int, default=1536, help="旧日志还原普通前缀所用物理块大小")
     args = parser.parse_args()
-    if args.compare_r5:
-        if args.log or args.predictions or args.skip:
-            parser.error("--compare-r5 直接读取两份客户端结果，不能同时指定日志、--predictions 或 --skip")
-        output = args.csv or R5_CSV
-        if output.resolve() in {p.resolve() for p in args.compare_r5}:
-            parser.error("CSV 不能覆盖输入文件")
+    if args.skip < 0 or args.block_size <= 0:
+        parser.error("--skip 必须非负，--block-size 必须为正")
+    if args.compare_r5 and (args.log or args.predictions or args.skip):
+        parser.error("--compare-r5 直接读取两份客户端结果，不能同时指定日志、--predictions 或 --skip")
+    if not args.log and not args.predictions:
+        clients = args.compare_r5 or (JSONL_A, JSONL_B)
+        logs = None if args.compare_r5 else (LOG_A, LOG_B)
         try:
-            report_r5(*args.compare_r5, args.ttft_unit, output)
+            report_r5(*clients, args.ttft_unit, args.csv or R5_CSV, logs, args.skip, args.block_size)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         return
     args.log = args.log or DEFAULT_LOG
     args.csv = args.csv or DEFAULT_CSV
-    if args.predictions is None and args.log == DEFAULT_LOG:
-        args.predictions = next((p for p in (DEFAULT_PREDICTIONS, EXAMPLE_PREDICTIONS) if p.is_file()), None)
-        if args.predictions:
-            print(f"读取客户端 TTFT 文件 {args.predictions}")
-    if args.skip < 0 or args.block_size <= 0:
-        parser.error("--skip 必须非负，--block-size 必须为正")
     if args.csv and args.csv.resolve() in {p.resolve() for p in (args.log, args.predictions) if p}:
         parser.error("CSV 不能覆盖输入文件")
     try:
