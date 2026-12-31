@@ -280,7 +280,7 @@ def compare_pairs(pairs, labels=("R3", "R5", "R5-R3")):
     return result
 
 
-def print_table(rows, fields):
+def print_table(rows, fields, label="group"):
     def fmt(row, key):
         value = row.get(key)
         if value is None:
@@ -291,7 +291,7 @@ def print_table(rows, fields):
             return f"{value:.3f}"
         return f"{value:.2f}"
 
-    table = [["group", "row", *fields.values()]]
+    table = [[label, "row", *fields.values()]]
     for row in rows:
         table.append([str(row["group"]), row["row"], *(fmt(row, key) for key in fields)])
     widths = [max(map(len, col)) for col in zip(*table)]
@@ -364,7 +364,7 @@ def compare_r5(first, second, unit, logs=None, skip=0, block_size=1536):
             row[f"{field}_saved_pct"] = 100 * saved / before if before and saved is not None else None
         if logs:
             server_a["ttft_ms"], server_b["ttft_ms"] = row["a_ttft_ms"], row["b_ttft_ms"]
-            pairs.append((group, server_a, server_b))
+            pairs.append((row["id"] or group, server_a, server_b))
         rows.append(row)
     if not rows:
         raise ValueError("没有可配对的 R5 请求。")
@@ -384,16 +384,25 @@ def add_r5_metrics(rows, pairs):
             row[f"a_{key}"], row[f"b_{key}"] = a.get(key), b.get(key)
             row[f"delta_{key}"] = diff[key]
         row.update({key: diff[key] for key in costs})
-    print("R5 配对均值，delta 为 B 减 A，复用率差值单位为百分点，耗时单位为 ms。")
-    print_table(report[-3:], TOKENS)
-    print_table(report[-3:], TIMES)
-    print("saved 为 A 减 B，extra 为 B 减 A。")
-    print_table([dict(report[-1], row="BvsA")], costs)
-    if operators:
-        print("算子耗时和调用次数的配对均值")
-        for key in operators:
-            print(key, *(f"{r['row']}={r[key]:.3f}" if r.get(key) is not None else f"{r['row']}=-"
-                         for r in report[-3:]))
+    print("每个 R5 的 A、B 和 B-A，末尾 AVG 为配对均值。复用率差值单位为百分点，缺失值显示为 -。")
+    print("TTFT 为客户端实测值，服务端阶段存在包含关系，不能直接相加。耗时单位为 ms。")
+    print("\n复用率、首 token 延迟和计算耗时")
+    compute = ("ttft_ms", "fa_core_ms", "fa_proj_ms", "fa_compute_ms", "gdn_core_ms", "kvb_ms", "prefix_io_ms")
+    print_table(report, {"reuse_pct": "reuse%", **{k: TIMES[k] for k in compute}}, "case")
+    print("\n加载、修正、打包和写入耗时")
+    print_table(report, {k: v for k, v in TIMES.items() if k not in compute}, "case")
+    print("\nToken 数和复用率")
+    print_table(report, TOKENS, "case")
+    print("\n节省量 saved 为 A 减 B，新增开销 extra 为 B 减 A。")
+    savings_fields = {**costs, "ttft_saved_ms": "TTFT_saved", "ttft_saved_pct": "saved%"}
+    print_table([dict(r, row="BvsA") for r in report[2::3]], savings_fields, "case")
+    for family in ("fa", "gdn", "kvb"):
+        prefix = f"op_{family}_"
+        for suffix, title in (("_ms", "耗时 (ms)"), ("_calls", "调用次数")):
+            fields = {k: k[len(prefix):-len(suffix)] for k in operators if k.startswith(prefix) and k.endswith(suffix)}
+            if fields:
+                print(f"\n{family.upper()} 算子{title}")
+                print_table(report, fields, "case")
 
 
 def report_r5(first, second, unit, output, logs=None, skip=0, block_size=1536):
@@ -406,6 +415,14 @@ def report_r5(first, second, unit, output, logs=None, skip=0, block_size=1536):
     if logs:
         print(f"R5 对比 A={logs[0]} + {first}，B={logs[1]} + {second}")
     rows = compare_r5(first, second, unit, logs, skip, block_size)
+    if not logs:
+        print("逐条 R5 客户端耗时 (ms)，saved 为 A 减 B。")
+        print_table(
+            [dict(r, group=r["id"] or r["group"], row="BvsA") for r in rows],
+            {"a_ttft_ms": "A_TTFT", "b_ttft_ms": "B_TTFT", "ttft_saved_ms": "TTFT_saved",
+             "ttft_saved_pct": "saved%", "a_total_time_ms": "A_total", "b_total_time_ms": "B_total"},
+            "case",
+        )
     valid = [r for r in rows if r["text_equal"] is not None]
     same = sum(r["text_equal"] for r in valid)
     print(f"A={first}  B={second}  R5 配对 {len(rows)} 组，节省量为 A 减 B。")
